@@ -64,8 +64,9 @@
 !> dT = Tsolid - Tref. The coefficient takes dT >= 0.02 K on both sides; the
 !> flux is that coefficient times dT with its sign: where a wall is colder than
 !> the air, the air gives up the heat the wall takes.
-!> For HeatSolve. HeatSolveVec hands over values interpolated to integration points,
-!> where a node without Tref is no longer recognisable; do not use it with these laws.
+!> HeatSolve and HeatSolveLegacy call these laws node by node and interpolate the results;
+!> do not ask for them at integration points ("... At IP"), where a node without Tref is
+!> no longer recognisable.
 !> \ingroup UDFs
 !------------------------------------------------------------------------------
 MODULE HybridWallLawCore
@@ -246,8 +247,8 @@ END FUNCTION WallHeatFlux
 !>    Thickness          wall distance up to which the film is full; it is gone at 1.3 times it
 !>    Speed              air speed at which the film is gone; not given: the film does not fade
 !>    Wall Coefficient   heat transfer coefficient the cells at a wall conduct at least [W/m2K]
-!> x = (wall distance). Needs the field Flow Solution. For HeatSolve, which asks
-!> for the conductivity node by node of the element it assembles.
+!> x = (wall distance). Needs the field Flow Solution. HeatSolve and HeatSolveLegacy ask
+!> for the conductivity node by node of the element they assemble; not thread-safe.
 !> \ingroup UDFs
 !------------------------------------------------------------------------------
 FUNCTION FilmConductivity(Model, n, x) RESULT(k)

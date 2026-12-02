@@ -1,5 +1,5 @@
 ! libgfortran on MinGW restores the numeric locale after each formatted transfer from a name the
-! UCRT has freed (GfortranLocale.c). LocaleCheck runs 200 000 formatted writes with allocation
+! UCRT has freed (GFortranLocaleFix.c). LocaleCheck runs 200 000 formatted writes with allocation
 ! traffic and counts those after which the C runtime's numeric locale is no longer "C".
 
 Check Keywords "Warn"

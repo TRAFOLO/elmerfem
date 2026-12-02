@@ -38,7 +38,7 @@ SUBROUTINE WallLawCheck(Model, Solver, dt, Transient)
       0.2_dp, 2.1_dp, -1.0_dp, 25.4_dp, 0.0_dp, 0.0_dp, 0.0_dp ], [7, N_CASES])
   REAL(KIND=dp), PARAMETER :: STRIP_DT_K = 50.0_dp
   REAL(KIND=dp) :: Arg(3), h, q, hRef, qRef, d, y
-  INTEGER(KIND=AddrInt) :: HtcProc, FluxProc
+  TYPE(C_FUNPTR) :: HtcProc, FluxProc
   TYPE(Element_t), POINTER :: Face, Previous
   TYPE(ValueList_t), POINTER :: BC
   INTEGER :: f, c, law, i, j, Calls, Differ

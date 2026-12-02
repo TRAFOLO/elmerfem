@@ -1,0 +1,75 @@
+! A Robin condition that takes its external temperature from a field the boundary's nodes do not
+! have: Tref is solved on body 2 only, the Robin face is on body 1. Such a node gives 0 for the
+! field, as ListGetReal does; the keyword handles of the vectorized HeatSolve interpolated the
+! dependency table at the HUGE marker instead and returned NaN (found on partition interfaces
+! of conjugate heat transfer cases, where the air-side field is missing on some solid nodes).
+Check Keywords "Warn"
+
+Header
+  Mesh DB "." "strip"
+End
+
+Simulation
+  Max Output Level = 5
+  Coordinate System = Cartesian 2D
+  Simulation Type = Steady State
+  Steady State Max Iterations = 1
+End
+
+Body 1
+  Equation = 1
+  Material = 1
+  Body Force = 1
+End
+
+Body 2
+  Equation = 2
+  Material = 1
+End
+
+Equation 1
+  Active Solvers(1) = 2
+End
+
+Equation 2
+  Active Solvers(1) = 1
+End
+
+Solver 1
+  Equation = "Reference Temperature"
+  Variable = "Tref"
+  Procedure = "ModelPDE" "AdvDiffSolver"
+  Linear System Solver = Direct
+  Linear System Direct Method = Umfpack
+End
+
+Solver 2
+  Equation = "Heat Equation"
+  Variable = "Temperature"
+  Procedure = "HeatSolve" "HeatSolver"
+  Linear System Solver = Direct
+  Linear System Direct Method = Umfpack
+End
+
+Material 1
+  Diffusion Coefficient = 1.0
+  Heat Conductivity = 1.0
+  Density = 1.0
+End
+
+Body Force 1
+  Heat Source = 1.0
+End
+
+Boundary Condition 1
+  Target Boundaries(1) = 1
+  Heat Transfer Coefficient = Real 10.0
+  External Temperature = Equals Tref
+End
+
+Boundary Condition 2
+  Target Boundaries(1) = 2
+  Tref = Real 300.0
+End
+
+Solver 2 :: Reference Norm = Real 1.36610761E-01

@@ -9,6 +9,20 @@ under **GPL-2.0+/LGPL-2.1**, identical to upstream Elmer (see `LICENSE.md`, `lic
 TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
 `fem/src/modules/` and `fem/src/`):
 
+- Upstream sync (DEV-1522): upstream `devel` of 2026-11-30 is merged in. Upstream renamed two solvers
+  that TRAFOLO calls: `"HeatSolve" "HeatSolver"` and `"StatElecSolve" "StatElecSolver"` are now the
+  vectorized solvers, and the former ones are `HeatSolveLegacy` and `StatElecSolveLegacy`, reached
+  with `Legacy Assembly = Logical True` (both are kept in the bundle). The conjugate heat transfer
+  additions moved with it: `Algebraic Upwinding` and the turbulent `Heat Conductivity Model` work in
+  the vectorized `HeatSolve` (first-order elements, steady state, vector assembly), as does
+  `Conservative Convection` (the heat a non-divergence-free coarse flow removes from a closed cavity
+  returns as a source spread by heat capacity, solved exactly with a rank-one update; tests
+  `HeatConservativeConvection*`; not with the Radiosity Model), and a conductivity
+  model it does not implement stops the run instead of being ignored. The keyword handles of the
+  vectorized solvers give 0 for a dependency missing on a node, as `ListGetReal` does: a Robin
+  condition reading the air-side reference temperature on a partition without it gave NaN (test
+  `HeatRobinMissingField`). `FindMumps.cmake` looks for METIS also in `libmumps_common` (MUMPS 4.10
+  built on METIS 5) and sets `METIS_NEEDED` again.
 - `htc_udf` — temperature-dependent convective heat-transfer-coefficient BC.
 - `ProcessFields`, `LoadFields` — transient winding-homogenization post-processing.
   `ProcessFields` scales the core loss (harmonic and transient GSE/iGSE) per node by the optional
@@ -21,7 +35,8 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   `loadfields_many_harmonics`. Test `circuits_transient_stranded_foster_ladder` pins the stranded
   reluctivity Foster ladder of order 2 and 4 (equal ladders agree, BDF2, trapezoid edges, start-up,
   two coils of different order in one model).
-- `StatElecSolveVec` — thin-layer Robin coefficient fix (missing `Eps0`).
+- `StatElecSolve` (the vectorized solver, `StatElecSolveVec` before the upstream sync) — thin-layer
+  Robin coefficient fix (missing `Eps0`).
 - Transient winding homogenization. The skin ladder of a stranded coil (`Sigma 33 y0`, `Sigma 33
   alpha`, `Sigma 33 Sigma(1,1)`, n = 1) runs in impedance form, R0 + L s/(1 + s tau) with R0 =
   1/G0, L = sigma alpha/G0^2, tau = sigma y0/G0, with one state per component
@@ -253,7 +268,7 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   `Element = p:1 b:4` that gave a singular bubble block (`LUDecomp: Matrix is singular`) in about
   6 % of `Step_stokes_heat_vec` runs at 16 or 32 threads, none in 600 runs after the fix. The flag
   and the point counts are now set per call, and the cache is initialized once, under a lock.
-  TRAFOLO's thermal runs use `HeatSolve`, which assembles serially and does not call it;
+  TRAFOLO's thermal runs used the scalar `HeatSolve` (now `HeatSolveLegacy`), which did not call it;
   `StatElecSolve` calls it in a threaded loop, but with first-order elements and no integration
   keywords the race only rewrote equal values. The distributed bundle is built without OpenMP,
   so shipped TRAFOLO never ran these loops threaded; the failure showed in threaded test builds.
@@ -602,16 +617,13 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   When the freed bytes start with a NUL it sets the user's Windows locale instead of "C" (in a plain
   gfortran program after 2 - 8 % of the formatted writes), and C code between two transfers (MATC,
   Lua) then parses and prints numbers with that locale's decimal separator, a comma on many European
-  systems. `ElmerSolver` now points libgfortran's `setlocale` import at a wrapper that returns a
-  copy of the queried name (`GfortranLocale.c`, MinGW only, needs the shared libgfortran), first
-  thing in the program and in the `ElmerSolver` routine, keeps the DLL of the wrapper loaded, and
-  says so in the banner (`libgfortran locale workaround installed.`; a warning, also in silent mode,
-  if it cannot or finds no import of libgfortran that resolves to `setlocale`). `ViewFactors` and
-  `Radiators` are not covered. With it the tube case ran through in 5 of 5 runs (2400 steps; the
-  unchanged build crashed at step 1135), the plain gfortran program kept "C" in all 200 000 writes,
-  and six tests give outputs identical to the last bit. Test: `robustness_gfortran_locale` (MinGW
-  builds: 200 000 formatted writes inside ElmerSolver leave the C runtime's numeric locale "C", and
-  the banner line; it also fails once a libgfortran no longer imports `setlocale`).
+  systems. The fork's own wrapper (`GfortranLocale.c`) was replaced in the upstream sync (DEV-1522) by
+  upstream's `GFortranLocaleFix.c`, which pins `LC_NUMERIC` to "C" and points libgfortran's
+  `setlocale` import at a no-op that reports "C", so the switching and the freed name are gone
+  altogether. `ElmerSolver(_mpi).exe` calls it first thing, before any formatted output, and the
+  `ElmerSolver` routine calls it again (idempotent). The banner line and the warning of the fork's
+  wrapper are gone with it. Test: `robustness_gfortran_locale` (MinGW builds: 200 000 formatted
+  writes inside ElmerSolver leave the C runtime's numeric locale "C").
 - Convection BC (`htc_udf`) that never stops a run (DEV-1622). `htc_evaluate` called `Fatal` when a
   surface passed 1500 K ("T_surface out of plausible range -- check SIF units") or a keyword was
   missing, so a model with unphysical losses (a reversed winding polarity, a voltage source far too
