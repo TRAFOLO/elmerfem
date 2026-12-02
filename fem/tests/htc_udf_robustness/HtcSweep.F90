@@ -33,7 +33,7 @@ SUBROUTINE HtcSweep(Model, Solver, dt, Transient)
   INTEGER, PARAMETER :: FCD_ORIENTS(5) = [ 0, 1, 2, 3, 77 ]
   INTEGER, PARAMETER :: FLUIDS(2) = [ 1, 42 ]
   REAL(KIND=dp) :: Temperatures(17), Spoilt(9), Arg(1), h, hReference, Nan, Inf
-  INTEGER(KIND=AddrInt) :: Htc
+  TYPE(C_FUNPTR) :: Htc
   TYPE(Element_t), POINTER :: Face, Previous, Face1
   TYPE(ValueList_t), POINTER :: Params
   LOGICAL :: Done(MAX_BCS)

@@ -295,7 +295,8 @@ Boundary Condition 7
 End
 
 Solver 9 :: Reference Norm = Real $Rdc
-Solver 9 :: Reference Norm Tolerance = Real 1E-06
+! The coil voltage of the last step is 8e-6 off DC since the circuit equations switch to BDF2 on step 2
+Solver 9 :: Reference Norm Tolerance = Real 1E-05
 Solver 10 :: Reference Norm = Real $Rdc
 Solver 10 :: Reference Norm Tolerance = Real 1E-06
 Solver 11 :: Reference Norm = Real $PJdc

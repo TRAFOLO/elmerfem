@@ -1,6 +1,6 @@
 !------------------------------------------------------------------------------
 !> TRAFOLO: formatted writes with ordinary allocation traffic, checking after
-!> each that the C runtime's numeric locale is still "C" (GfortranLocale.c:
+!> each that the C runtime's numeric locale is still "C" (GFortranLocaleFix.c:
 !> without the workaround it is the user's locale after a few percent of them).
 !------------------------------------------------------------------------------
 SUBROUTINE LocaleCheck(Model, Solver, dt, Transient)

@@ -12,7 +12,10 @@ du -sh "$INSTALL"
 KEEP="CircuitsAndDynamics CoilSolver CoordinateTransform DirectionSolver HeatSolve \
 LoadFields MagnetoDynamics MagnetoDynamics2D Poisson ProcessFields \
 ReloadData ResultOutputSolve SaveData StatCurrentSolve StatElecSolve StatElecSolveVec \
-WPotentialSolver htc_udf FlowSolve DistanceSolve ModelPDE HybridWallLaw"   # the last four: TRAFOLO Thermal's conjugate heat transfer
+WPotentialSolver htc_udf FlowSolve DistanceSolve ModelPDE HybridWallLaw \
+HeatSolveLegacy StatElecSolveLegacy"
+# htc_udf to HybridWallLaw: TRAFOLO Thermal's conjugate heat transfer. The *Legacy modules:
+# "Legacy Assembly = True" in HeatSolve and StatElecSolve delegates to them.
 
 cd "$LIB"
 mkdir -p /tmp/elmer_keep
@@ -29,7 +32,7 @@ echo "deleted $DELETED non-whitelist modules; kept: $(ls *.dll | wc -l) + SOLVER
 # --- dev tools and build-time files ---
 cd "$INSTALL/bin"
 rm -f Mesh2D.exe ViewFactors.exe Radiators.exe GebhardtFactors.exe \
-      elmerf90 elmerf90.bat elmerld elmerld.bat ElmerSolver_mpi.bat \
+      elmerf90 elmerf90.bat elmerf90.exe elmerld elmerld.bat elmerld.exe ElmerSolver_mpi.bat \
       *.dll.a *.a
 # keep: ElmerSolver.exe ElmerSolver_mpi.exe ElmerGrid.exe + runtime DLLs
 

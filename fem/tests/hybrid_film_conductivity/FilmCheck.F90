@@ -34,7 +34,7 @@ SUBROUTINE FilmCheck(Model, Solver, dt, Transient)
       0.02_dp, 0.0225_dp, 5.0_dp ], [3, N_CASES])
   TYPE(Variable_t), POINTER :: Distance, Flow
   TYPE(Element_t), POINTER :: Element, Previous
-  INTEGER(KIND=AddrInt) :: FilmProc
+  TYPE(C_FUNPTR) :: FilmProc
   REAL(KIND=dp) :: Arg(1), d(8), k, kRef, Fastest
   INTEGER :: c, e, i, n, node, Calls, Differ
 

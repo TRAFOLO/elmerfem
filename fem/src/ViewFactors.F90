@@ -3,20 +3,20 @@
 ! *  Elmer, A Finite Element Software for Multiphysical Problems
 ! *
 ! *  Copyright 1st April 1995 - , CSC - IT Center for Science Ltd., Finland
-! * 
+! *
 ! *  This program is free software; you can redistribute it and/or
 ! *  modify it under the terms of the GNU General Public License
 ! *  as published by the Free Software Foundation; either version 2
 ! *  of the License, or (at your option) any later version.
-! * 
+! *
 ! *  This program is distributed in the hope that it will be useful,
 ! *  but WITHOUT ANY WARRANTY; without even the implied warranty of
 ! *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 ! *  GNU General Public License for more details.
 ! *
 ! *  You should have received a copy of the GNU General Public License
-! *  along with this program (in file fem/GPL-2); if not, write to the 
-! *  Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor, 
+! *  along with this program (in file fem/GPL-2); if not, write to the
+! *  Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
 ! *  Boston, MA 02110-1301, USA.
 ! *
 ! *****************************************************************************/
@@ -32,7 +32,7 @@
 ! *  Web:     http://www.csc.fi/elmer
 ! *  Address: CSC - IT Center for Science Ltd.
 ! *           Keilaranta 14
-! *           02101 Espoo, Finland 
+! *           02101 Espoo, Finland
 ! *
 ! *  Original Date: 02 Jun 1997
 ! *
@@ -50,16 +50,19 @@
    END MODULE ViewFactorGlobals
 
 !------------------------------------------------------------------------------
-!> A separate program that computes the view factors to an external file. 
+!> A separate program that computes the view factors to an external file.
 !> This file is later used within the ElmerSolver. If the view factor files
-!> do not exist, a system call for this program is performed. 
+!> do not exist, a system call for this program is performed.
 !------------------------------------------------------------------------------
-      
+
    PROGRAM ViewFactors
-   
+
      USE ViewUtils
      USE DefUtils
+     USE ParallelUtils, ONLY : ParallelInit, ParallelFinalize
      USE ViewFactorGlobals
+     USE MeshTransform, ONLY : RigidMeshMapping
+     USE MainUtils, ONLY : AddEquationBasics, AddEquationSolution, SingleSolver
 
      IMPLICIT NONE
 
@@ -72,12 +75,13 @@
      TYPE(Element_t),POINTER :: Element
      TYPE(Nodes_t) :: ElementNodes
      TYPE(ValueList_t), POINTER :: BC, Params, RadList
+     TYPE(Solver_t), POINTER :: RadSolver
 
      ! parameters for the actual vf/radiator computations
      !---------------------------------------------------
-     INTEGER :: divide, LineFlag, LineInteg, TriInteg, QuadInteg
+     INTEGER :: divide, LineFlag, LineInteg, TriInteg, QuadInteg, NSymmetry
      REAL(KIND=dp) :: AreaEPS, RayEPS, FactEPS
-     INTEGER :: NRays, CombineInt
+     INTEGER :: NRays, CombineInt, ClosedFormInt, ShaftStatInt, ClipInt, RayCullInt
      LOGICAL :: Combine, Combine3D, ElimBB
      REAL(KIND=dp), POINTER :: Coord(:)
      INTEGER, POINTER :: Type(:)
@@ -86,25 +90,33 @@
 
      ! misc variables
      ! --------------
-     CHARACTER(:), ALLOCATABLE :: RadiationFlag
+     CHARACTER(:), ALLOCATABLE :: str, MeshDirName, FactorsSuffix
      CHARACTER(LEN=MAX_NAME_LEN) :: ModelName
      LOGICAL :: CylindricSymmetry, GotIt, Found, Radiation
 
      REAL(KIND=dp) :: MinFactor, Direction, Nrm(3)
 
      LOGICAL, ALLOCATABLE :: RadiationBC(:)
-     LOGICAL :: RadiationOpen
+     LOGICAL :: RadiationOpen, UseSymmetry
      INTEGER :: RadiationBody, MaxRadiationBody
      TYPE(Element_t), POINTER :: RadElements(:)
- 
+
      REAL(KIND=dp) :: at, rt, at2, rt2
      INTEGER :: i,j,k,l,t,n,Ni,istat
+
+     ! MPI row-decomposition for view factor computation
+     INTEGER :: nLocal, n_global, iStart_local, myRank, nProcs, vf_comm, mpiErr
+     REAL(KIND=dp), ALLOCATABLE :: Factors_local(:)
 
      ! Radiators on/off, coordinates
      !------------------------------
      INTEGER :: NofRadiators
-     LOGICAL :: DoRadiators
+     LOGICAL :: DoRadiators, DoMapping
      REAL(KIND=dp), POINTER :: Radiators(:,:)
+
+     ! .TRUE. only when InitMPI() really took MPI up.  ELMER_NO_MPI leaves it
+     ! down, and MPI must then not be touched again on the way out either.
+     LOGICAL :: MPIInitDone = .FALSE.
 
      INTEGER, PARAMETER :: VFUnit = 10
      CHARACTER(*), PARAMETER :: Caller = 'ViewFactors'
@@ -113,7 +125,7 @@
         SUBROUTINE RadiatorFactors3D(n, Surf, Type, Coord, Normals, &
            RT_n, RT_Surf, RT_Data, RT_Perm, RT_Type, RT_Coord, &
                NofRadiators, RadiatorCoord, LineFlag, Factors, Feps, &
-                 Aeps, Reps, Nr, NInteg2, NInteg3, NInteg4, Combine) BIND(C)
+                 Aeps, Reps, Nr, NInteg2, NInteg3, NInteg4, Combine, ClosedForm, ShaftStat, Clip, RayCull) BIND(C)
 
           USE, INTRINSIC :: ISO_C_BINDING
           IMPLICIT NONE
@@ -128,12 +140,14 @@
 
           REAL(KIND=dp) :: Feps, Aeps, Reps
           INTEGER :: Nr, NInteg2, NInteg3, NInteg4, Combine, LineFlag
+          INTEGER :: ClosedForm, ShaftStat, Clip, RayCull
         END SUBROUTINE RadiatorFactors3D
 
 
         SUBROUTINE ViewFactors3D(n, Surf, Type, Coord, Normals, &
           RT_n, RT_Surf, RT_Data, RT_Perm, RT_Type, RT_Coord, &
-              Factors, Feps, Aeps, Reps, Nr, NInteg2, NInteg3, NInteg4, Combine) BIND(C)
+              Factors, Feps, Aeps, Reps, Nr, NInteg2, NInteg3, NInteg4, Combine, &
+              iStart, nLocal, mpiRank, ClosedForm, ShaftStat, Clip, RayCull) BIND(C)
 
             USE, INTRINSIC :: ISO_C_BINDING
             IMPLICIT NONE
@@ -148,12 +162,13 @@
 
             REAL(KIND=dp) :: Feps, Aeps, Reps
             INTEGER :: Nr, NInteg2, NInteg3, NInteg4, Combine
+            INTEGER :: iStart, nLocal, mpiRank, ClosedForm, ShaftStat, Clip, RayCull
         END SUBROUTINE ViewFactors3D
 
 
         SUBROUTINE ViewFactorsAxis(n, surf, crd, vf, idiv, fast) BIND(C)
             USE, INTRINSIC :: ISO_C_BINDING
-            IMPLICIT NONE 
+            IMPLICIT NONE
             INTEGER, PARAMETER :: dp = 8
             REAL(KIND=dp) :: crd(*), vf(*)
             INTEGER :: n, surf(*), idiv, fast
@@ -161,6 +176,9 @@
      END INTERFACE
 !------------------------------------------------------------------------------
 
+     ! MPI initialisation — must come before any Elmer or MPI calls.
+     ! Sets ParEnv%MyPE, ParEnv%PEs and ELMER_COMM_WORLD.
+     CALL InitMPI()
      CALL Info( Caller, ' ', Level=3 )
      CALL Info( Caller, '==================================================', Level=3 )
      CALL Info( Caller, ' E L M E R  V I E W F A C T O R S,  W E L C O M E',  Level=3  )
@@ -169,7 +187,7 @@
 !------------------------------------------------------------------------------
 !    Read element definition file, and initialize element types
 !------------------------------------------------------------------------------
-     CALL InitializeElementDescriptions
+     CALL InitializeElementDescriptions()
 !------------------------------------------------------------------------------
 !    Read Model from Elmer Data Base
 !------------------------------------------------------------------------------
@@ -177,8 +195,31 @@
      CALL Info(Caller,'Computing view factors/radiator factors as defined in file: ' &
                 //TRIM(ModelName),Level=5)
 
-     CALL InitModel( Model, Mesh)
+     CALL InitModel( Model, Mesh, RadSolver )
      Params => GetSolverParams()
+     Params => RadSolver % Values
+
+!------------------------------------------------------------------------------
+
+     ! Lets do mapping if requested.
+     CALL SetCurrentMesh( Model,Mesh )
+
+     DoMapping = .FALSE.
+     ! We can execute the radiation solver in a true way
+     DO i=1,Model % NumberOfSolvers
+       IF(ListGetLogical(Model % Solvers(i) % Values,'Viewfactor Mapping Solver',Found ) ) THEN
+         DoMapping = .TRUE.
+         CALL AddAndExecuteSingleSolver(i)
+       END IF
+     END DO
+     ! Or only use the rigid mesh mapping of the bodies/boundaries
+     IF(.NOT. DoMapping) THEN
+       IF(GetLogical( RadSolver % Values,'Viewfactor Rigid Mesh Mapping', Found ) ) THEN
+         DoMapping = .TRUE.
+         CALL RigidMeshMapping( Model, Mesh, .TRUE. )
+       END IF
+     END IF
+
 !------------------------------------------------------------------------------
 
      ! Check if computing radiator factors (as opposed to view factors)
@@ -196,8 +237,9 @@
                I2S(NofRadiators) // ' radiative sources', LEVEL=5 )
      END IF
 
+
 !------------------------------------------------------------------------------
-     CALL SymmetryDuplication(Mesh)
+     CALL SymmetryDuplication(Mesh,Nsymmetry)
 !------------------------------------------------------------------------------
 
      CALL SetCurrentMesh( Model,Mesh )
@@ -217,7 +259,7 @@
      ALLOCATE( ElementNodes % x(Model % MaxElementNodes), &
          ElementNodes % y(Model % MaxElementNodes), &
          ElementNodes % z(Model % MaxElementNodes),STAT=istat )
-     
+
      IF ( CylindricSymmetry ) THEN
        ALLOCATE( Coord(2 * Mesh % NumberOfNodes), STAT=istat )
        DO i=1,Mesh % NumberOfNodes
@@ -253,8 +295,8 @@
        BC => GetBC()
        IF ( .NOT. ASSOCIATED( BC ) ) CYCLE
 
-       RadiationFlag = GetString( BC, 'Radiation',GotIt )
-       IF ( GotIt .AND. RadiationFlag == 'diffuse gray' ) THEN
+       str = GetString( BC, 'Radiation',GotIt )
+       IF ( GotIt .AND. str == 'diffuse gray' ) THEN
          t = MAX(1, GetInteger( BC, 'Radiation Boundary', GotIt ) )
          MaxRadiationBody = MAX(t, MaxRadiationBody)
        END IF
@@ -271,12 +313,21 @@
      RadiationBC = .FALSE.
 !------------------------------------------------------------------------------
 
-     DO RadiationBody = 1, MaxRadiationBody      
+     DO RadiationBody = 1, MaxRadiationBody
+
+       ! Initialise MPI context unconditionally so WriteOutputFile guard
+       ! (IF myRank==0) is always valid regardless of geometry path.
+       myRank  = ParEnv % MyPE
+       nProcs  = ParEnv % PEs
+       vf_comm = ParEnv % ActiveComm
+       iStart_local = 0
+       n_global     = 0
+
        IF( MaxRadiationBody > 1) THEN
          CALL Info(Caller,'Computing view factors for radiation body' // I2S(RadiationBody), Level=3)
        END IF
        at2 = CPUTime(); rt2 = RealTime()
-         
+
        ! loop to get the surfaces participating in radiation, discard the rest
        ! of the elements...
        !------------------------------------------------------------------------------
@@ -296,19 +347,20 @@
 
        Ni = N
        IF ( DoRadiators ) Ni = NofRadiators
-       
+
        ! Allocate arrays
        ! ---------------
        ALLOCATE( Areas(n), STAT=istat )
        IF ( CylindricSymmetry ) THEN
          ALLOCATE( Surf(2*n), Factors(n*n), STAT=istat )
        ELSE
-         ALLOCATE( Normals(3*n), Factors(n*n), Surf(4*n), Type(n), STAT=istat )
+         ! Factors allocated later, after MPI geometry gather determines n_global
+         ALLOCATE( Normals(3*n), Surf(4*n), Type(n), STAT=istat )
        END IF
        IF ( istat /= 0 ) THEN
          CALL Fatal( Caller, 'Memory allocation error. Aborting' )
        END IF
-       
+
        ! go through all surfaces participating in radiation for normal direction:
        ! ------------------------------------------------------------------------
        DO i=1,n
@@ -317,9 +369,9 @@
 
          k = GetElementNOFNodes()
          CALL GetElementNodes(ElementNodes)
-                  
+
          Areas(i) = ElementArea(Mesh, Element, Element % Type % NumberOfNodes)
-         
+
          ! Figure out normal direction
          ! ---------------------------
 
@@ -346,22 +398,29 @@
 
        CALL Info( Caller, 'Computing viewfactors/radiator factors...', Level=4 )
        at = CPUTime(); rt = RealTime()
-       
+
        ! Keyword common to cyl symm & cartesian 2d (handled by different codes)
        ! ----------------------------------------------------------------------
+       CombineInt = 0
+       Combine3D = .FALSE.
+
        Combine = GetLogical( Params, 'Viewfactor combine elements',GotIt)
-       IF ( .NOT. GotIt ) Combine = .TRUE.
-       IF( Combine ) THEN
-         CombineInt = 1
+       IF( Mesh % MeshDim == 2 ) THEN
+         IF ( .NOT. GotIt ) Combine = .TRUE.
+         IF( Combine ) CombineInt = 1
        ELSE
-         CombineInt = 0
+         Combine3D = Combine
        END IF
 
        ElimBB = .NOT. GetLogical( Params,'Viewfactor BBox Shadow', GotIt)
-       
+
        IF ( CylindricSymmetry ) THEN
-         ! axicymmetric case (radiators not implemeted)
-         ! --------------------------------------------
+         ! Axisymmetric case (radiators not implemented).
+         ! MPI row decomposition is not yet implemented for this path;
+         ! the computation runs on every rank but only rank 0 writes output.
+         IF ( nProcs > 1 ) CALL Warn(Caller, &
+             'MPI: axisymmetric view factors computed redundantly on all ranks')
+         n_global = n
          divide = GetInteger( Params, 'Viewfactor divide',GotIt)
          IF ( .NOT. GotIt ) Divide = 1
          CALL ViewFactorsAxis( N, Surf, Coord, Factors, divide, CombineInt )
@@ -370,20 +429,49 @@
          ! ---------------------------------------------------------------------------
 
          CALL GetCartParameters( AreaEPS, FactEPS, RayEps, Nrays, LineInteg, QuadInteg, &
-                        TriInteg, Combine3D )
+                        TriInteg, UseSymmetry, ClosedFormInt, ShaftStatInt, ClipInt, RayCullInt )
 
          Mesh % NumberOfBulkElements = n
          Mesh % Elements => RadElements
          Mesh % NumberOfBoundaryElements = 0
 
-         ! Extract the surfaces from given mesh to arrays passed to the view factor code
+         ! Extract the surfaces from given mesh to arrays passed to the view factor code.
+         ! All ranks load the full mesh (LoadModel uses 1,0), so n is identical on all
+         ! ranks — no geometry communication needed.
          ! -----------------------------------------------------------------------------
          CALL ExtractMeshInfo( Mesh, n, Coord, Surf, Type )
 
+         ! --- MPI: split computation rows evenly across ranks ---
+         ! All ranks have identical geometry; only the C-kernel work is distributed.
+         IF( nProcs > 1 ) THEN
+           n_global     = n
+           nLocal       = n / nProcs + MERGE(1, 0, myRank < MOD(n, nProcs))
+           iStart_local = myRank * (n / nProcs) + MIN(myRank, MOD(n, nProcs))
+           CALL Info(Caller,'MPI: '//I2S(nProcs)//' ranks, '// &
+               'local rows '//I2S(iStart_local)//'..'//I2S(iStart_local+nLocal-1)// &
+               ' of '//I2S(n_global), Level=5)
+           IF(UseSymmetry) CALL Fatal(Caller,'"Viewfactor use symmetry" not implemented in parallel!')
+         ELSE
+           n_global = n
+           nLocal = n
+           iStart_local = 0
+           IF(UseSymmetry) THEN
+             ! When we use symmetry the only compute the n/2 first rows
+             nLocal = n / 2
+           ELSE
+             nLocal = n
+           END IF
+         END IF
+
+         ! Allocate local Factors for C kernel (nLocal rows × n_global cols)
+         ALLOCATE( Factors_local(nLocal * n_global), STAT=istat )
+         IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error for Factors_local')
+         Factors_local = 0.0_dp
+
          ! In order to speed up shadowing checks, if requested, reduce the mesh complexity by finding
          ! simply connected planar areas, and replace the mesh within by few quads or triangles. Also
-         ! potentially finds circular planar areas (disabled atm). This scheme fails if the areas are
-         ! not convex or contain holes. Alternatively a surface or volume mesh may be given from disk.
+         ! potentially finds circular planar areas (disabled atm). Alternatively a surface or volume
+         ! mesh may be given from disk.
          !-------------------------------------------------------------------------------------------
          BLOCK
            !------------------------------------------------------
@@ -394,6 +482,13 @@
            INTEGER, POINTER :: RT_Type(:)
            REAL(KIND=dp), POINTER :: RT_Coord(:)
            INTEGER, ALLOCATABLE ::  RT_Surf(:), RT_Perm(:), Ref(:)
+
+           ! Hoisted out of the two branches further down: nested BLOCKs are
+           ! miscompiled by some compilers (Intel 20.0), and neither branch
+           ! needed a scope of its own.
+           INTEGER :: base_n, rem_n, n2, FlattenBody, FlattenDir
+           INTEGER, ALLOCATABLE :: recvcounts(:), displs(:)
+           REAL(KIND=dp), ALLOCATABLE :: dummy_recv(:)
            !------------------------------------------------------
 
            RT_n = 0
@@ -401,9 +496,15 @@
            RT_Coord => Coord
 
            IF (Combine3D) THEN
-             ! Automatic planar area reduction for a coarser shadow mesh
-             ! ---------------------------------------------------------
-             RT_Mesh => PlanarReduce(n, Normals, Coord, Mesh)
+             ! All ranks have the full mesh (LoadModel uses 1,0), so PlanarReduce
+             ! is available in MPI mode — every rank produces the same result.
+             FlattenBody = ListGetInteger( Params,'Viewfactor Flatten Body', GotIt )
+             FlattenDir = ListGetInteger( Params,'Viewfactor Flatten Direction', GotIt )
+             IF(FlattenBody > 0 .AND. .NOT. GotIt ) THEN
+               CALL Fatal(Caller,'Give "Viewfactor Flatten Direction" too!')
+             END IF
+
+             RT_Mesh => PlanarReduce(n, Normals, Coord, Mesh, FlattenBody, FlattenDir )
            ELSE
              ! Given surface OR volume shadow mesh from disk
              ! ---------------------------------------------
@@ -413,25 +514,117 @@
            ! Extract possible shadowing surfaces
            ! -----------------------------------
            CALL ExtractMeshInfo( RT_Mesh, RT_n, RT_Coord, RT_Surf, RT_Type, RT_Data, RT_Perm, ElimBBox = ElimBB )
+
+           ! ExtractMeshInfo returns immediately when there is no shadow mesh,
+           ! leaving these three unallocated, and the deallocation below shows
+           ! Data/Perm need not come back allocated even when there is one.
+           ! They are passed to assumed-size dummies of ViewFactors3D and
+           ! RadiatorFactors3d, which an unallocated allocatable must not be, so
+           ! make sure they exist whether or not they carry anything.
+           IF ( .NOT. ALLOCATED(RT_Surf) ) THEN
+             ALLOCATE( RT_Surf(1) ); RT_Surf = 0
+           END IF
+           IF ( .NOT. ALLOCATED(RT_Perm) ) THEN
+             ALLOCATE( RT_Perm(1) ); RT_Perm = 0
+           END IF
+           IF ( .NOT. ALLOCATED(RT_Data) ) THEN
+             ALLOCATE( RT_Data(1) ); RT_Data = 0.0_dp
+           END IF
+
+           ! Shadow mesh is fully available on all ranks:
+           !  - LoadShadowMesh: reads mesh files directly (serial, no MPI)
+           !  - LoadMesh2: called with (1,0) above so all ranks load the full mesh
+           ! No gather needed.
+
            IF ( RT_n > 0 ) THEN
              CALL Info(Caller,'Using separate mesh for shadowing, #elements = '//I2S(RT_n),Level=5)
-             
-             WRITE (Message,'(A,2F8.2)') 'Shadow mesh defined time (s):',&
+
+             WRITE (Message,'(A,2F8.2)') 'Shadow mesh defined in time (s):',&
                  CPUTime()-at2, Realtime()-rt2
              CALL Info( Caller,Message, Level=3 )
              at2 = CPUTime(); rt2 = RealTime()
+
+             ! This is mean mainly for debugging & creating pictures of the joining algorithm.
+             ! End-users will use this probably very rarely.
+             IF ( GetLogical( Params,'Shadow Mesh Save', GotIt) ) THEN
+               str = "ShadowMesh"
+               CALL MakeDirectory(TRIM(str) // CHAR(0))
+               CALL WriteMeshToDisk2(Model, RT_Mesh, str )
+               CALL Info(Caller,'Saved shadow mesh to file: '//TRIM(str))
+               IF ( GetLogical( Params,'Shadow Mesh Stop', GotIt) ) STOP
+             END IF
+
            END IF
-             
+
            ! ... and finally the beef:
            ! -------------------------
            IF ( DoRadiators ) THEN
+             ! Radiators: no MPI row decomposition yet; serial path unchanged
+             ALLOCATE( Factors(NofRadiators * n_global), STAT=istat )
+             IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error for Factors')
              CALL RadiatorFactors3d( n, Surf, TYPE, Coord, Normals, RT_n, RT_Surf, &
                   RT_Data, RT_Perm, RT_Type, RT_Coord, NofRadiators, Radiators, LineFlag, &
-                       Factors, AreaEPS, FactEPS, RayEPS, Nrays, LineInteg, TriInteg, QuadInteg, CombineInt )
+                       Factors, AreaEPS, FactEPS, RayEPS, Nrays, LineInteg, TriInteg, QuadInteg, CombineInt, &
+                         ClosedFormInt, ShaftStatInt, ClipInt, RayCullInt )
            ELSE
              CALL ViewFactors3D( n, Surf, Type, Coord, Normals, RT_n, RT_Surf, &
-                  RT_Data, RT_Perm, RT_Type, RT_Coord, Factors, AreaEPS, FactEPS, RayEPS, &
-                      Nrays, LineInteg, TriInteg, QuadInteg, CombineInt )
+                  RT_Data, RT_Perm, RT_Type, RT_Coord, Factors_local, AreaEPS, FactEPS, RayEPS, &
+                      Nrays, LineInteg, TriInteg, QuadInteg, CombineInt, &
+                      iStart_local, nLocal, myRank, ClosedFormInt, ShaftStatInt, ClipInt, RayCullInt )
+
+             ! RayCullInt comes back resolved: the automatic setting is only
+             ! decided in InitStuff, which is where the shadow mesh size is
+             ! finally known.
+             IF ( RayCullInt == 1 ) &
+               CALL Info(Caller,'Culling the rays of each pair to its shaft candidates',Level=8)
+
+             ! Gather local rows to rank 0 only — only rank 0 needs the full
+             ! matrix for normalisation and output.  Non-root ranks send their
+             ! rows but receive nothing, saving O(N²) memory and Newton work.
+             IF ( nProcs > 1 ) THEN
+               ALLOCATE( recvcounts(0:nProcs-1), displs(0:nProcs-1) )
+               base_n = n_global / nProcs;  rem_n = MOD(n_global, nProcs)
+               DO i = 0, nProcs-1
+                 recvcounts(i) = (base_n + MERGE(1,0,i<rem_n)) * n_global
+               END DO
+               displs(0) = 0
+               DO i = 1, nProcs-1
+                 displs(i) = displs(i-1) + recvcounts(i-1)
+               END DO
+               IF ( myRank == 0 ) THEN
+                 ALLOCATE( Factors(n_global * n_global), STAT=istat )
+                 IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error for Factors')
+                 CALL MPI_Gatherv( Factors_local, nLocal*n_global, MPI_DOUBLE_PRECISION, &
+                     Factors, recvcounts, displs, MPI_DOUBLE_PRECISION, 0, vf_comm, mpiErr )
+               ELSE
+                 ALLOCATE( dummy_recv(1) )  ! receive buffer ignored on non-root
+                 CALL MPI_Gatherv( Factors_local, nLocal*n_global, MPI_DOUBLE_PRECISION, &
+                     dummy_recv, recvcounts, displs, MPI_DOUBLE_PRECISION, 0, vf_comm, mpiErr )
+               END IF
+               DEALLOCATE( recvcounts, displs )
+             ELSE
+               IF( UseSymmetry ) THEN
+                 ! Do not ever create the full matrix but directly reduce the size to half.
+                 n2 = n_global/2
+                 ALLOCATE( Factors(n2*n2), STAT=istat )
+                 IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error for Factors')
+                 DO i=1,n2
+                   DO j=1,n2
+                     Factors((i-1)*n2+j) = Factors_local((i-1)*n+j) + Factors_local((i-1)*n+j+n2)
+                   END DO
+                 END DO
+                 n = n2
+                 ni = n2
+               ELSE
+                 ! Take over the storage, a copy would double the O(N^2) peak memory.
+                 CALL MOVE_ALLOC( Factors_local, Factors )
+               END IF
+             END IF
+             IF ( ALLOCATED(Factors_local) ) DEALLOCATE( Factors_local )
+             ! IterSolv uses ipar=0/dProc=0 → sequential BLAS dot products,
+             ! no MPI.  Non-root ranks skip the IF(myRank==0) normalisation
+             ! block below and loop back; the next body's MPI_Gatherv acts as
+             ! the natural synchronisation point, so no explicit barrier needed.
            END IF
 
            IF (RT_n>0) THEN
@@ -441,49 +634,160 @@
            END IF
          END BLOCK
        END IF  ! CylindricSymmetry
-       
+
        WRITE (Message,'(A,2F8.2)') 'View factors/radiator factors computed in time (s):',&
            CPUTime()-at2, Realtime()-rt2
        CALL Info( Caller,Message, Level=3 )
        at2 = CPUTime(); rt2 = RealTime()
 
-       CALL SymmetryReduction(DoRadiators,NofRadiators,n,Ni,Factors)
+       ! Only rank 0 has the full Factors matrix — normalisation and output
+       ! are rank-0-only operations.  Other ranks already did their work.
+       IF ( myRank == 0 ) THEN
+         IF(.NOT. UseSymmetry) THEN
+           CALL SymmetryReduction(DoRadiators,NofRadiators,n,Ni,Factors)
+         END IF
 
-       CALL FindInitialMinMax(Ni,N,Factors,RadiationOpen)
-       CALL NormalizeFactors(Model,DoRadiators,NofRadiators,n,Factors,RadiationOpen)
-       CALL FindNormalizedMinMax(Ni,n,Factors)
+         CALL FindInitialMinMax(Ni,N,Factors,RadiationOpen)
+         CALL NormalizeFactors(Model,DoRadiators,NofRadiators,n,Factors,RadiationOpen)
+         CALL FindNormalizedMinMax(Ni,n,Factors)
 
-       WRITE (Message,'(A,2F8.2)') 'View factors manipulated in time (s):',&
-           CPUTime()-at2, realtime()-rt2
-       CALL Info( Caller,Message, Level=3 )
-       at2 = CPUTime(); rt2 = RealTime()
-              
-       IF(InfoActive(12)) CALL ViewFactorsLumping()       
-       CALL WriteOutputFile(DoRadiators,Ni,n,Factors,RadiationBody)
+         WRITE (Message,'(A,2F8.2)') 'View factors manipulated in time (s):',&
+             CPUTime()-at2, realtime()-rt2
+         CALL Info( Caller,Message, Level=3 )
+         at2 = CPUTime(); rt2 = RealTime()
 
-       WRITE (Message,'(A,2F8.2)') 'View factors saved in time (s):',&
-           CPUTime()-at2, realtime()-rt2
-       CALL Info( Caller,Message, Level=3 )
-       at2 = CPUTime(); rt2 = RealTime()
+         IF(InfoActive(12)) CALL ViewFactorsLumping()
+         CALL WriteOutputFile(DoRadiators,Ni,n,Factors,RadiationBody)
 
-       DEALLOCATE( Surf, Factors, Areas )
+         WRITE (Message,'(A,2F8.2)') 'View factors saved in time (s):',&
+             CPUTime()-at2, realtime()-rt2
+         CALL Info( Caller,Message, Level=3 )
+         at2 = CPUTime(); rt2 = RealTime()
+       END IF
+
+       DEALLOCATE( Surf, Areas )
+       IF ( ALLOCATED(Factors) ) DEALLOCATE( Factors )
        IF ( .NOT. CylindricSymmetry ) DEALLOCATE(Normals, Type)
-       
+
      END DO  ! Of radiation RadiationBody
 
      WRITE (Message,'(A,2F8.2)') 'View factors all done in time (s):',&
          CPUTime()-at, realtime()-rt
      CALL Info( Caller,Message, Level=3 )
-     
+
      CALL FLUSH(6)
+     ! Skipped under ELMER_NO_MPI: ParEnvFinalize() opens with an
+     ! MPI_BARRIER on ELMER_COMM_WORLD, and handing MPI_Comm_f2c a
+     ! communicator before MPI_Init aborts the process.  That abort came
+     ! after the factors were computed and written, so with the exit status
+     ! of the spawn discarded it used to leave no trace at all.
+     IF ( MPIInitDone ) CALL ParallelFinalize()
 
 CONTAINS
 
+
+
 !------------------------------------------------------------------------------
-   SUBROUTINE InitModel(Model,Mesh)
+!> Adds flags for active solvers.
+!------------------------------------------------------------------------------
+  SUBROUTINE AddAndExecuteSingleSolver(Solver_ind)
+!------------------------------------------------------------------------------
+    INTEGER :: Solver_ind
+
+    INTEGER :: i,j,nlen
+    LOGICAL :: Found
+    INTEGER, POINTER :: ActiveSolvers(:)
+    CHARACTER(:), ALLOCATABLE :: eq
+    REAL(KIND=dp), POINTER :: sTime(:), sStep(:)
+    TYPE(Solver_t), POINTER :: Solver
+
+    CALL Info(Caller,'Running Viewfactor Mapping Solver: '//I2S(Solver_ind),Level=5)
+
+    CALL Info(Caller,'Setting mesh coordinates and time',Level=12)
+
+    CALL SetCurrentMesh( Model,Mesh )
+
+    CALL VariableAdd( Mesh % Variables, Mesh, &
+        Name='Coordinate 1',DOFs=1,Values=Mesh % Nodes % x )
+    CALL VariableAdd(Mesh % Variables,Mesh, &
+        Name='Coordinate 2',DOFs=1,Values=Mesh % Nodes % y )
+    CALL VariableAdd(Mesh % Variables,Mesh, &
+        Name='Coordinate 3',DOFs=1,Values=Mesh % Nodes % z )
+
+    ALLOCATE(sTime(1),sStep(1))
+    sTime = 0.0_dp
+    sStep = 1.0_dp
+    CALL VariableAdd( Mesh % Variables, Mesh, Name='Time',DOFs=1, Values=sTime )
+    CALL VariableAdd( Mesh % Variables, Mesh, Name='Timestep', DOFs=1, Values=sStep )
+
+
+    CALL Info('AddSolver','Setting up solver: '//I2S(Solver_ind),Level=10)
+    Solver => Model % Solvers(Solver_ind)
+
+    eq = ListGetString( Solver % Values,'Equation', Found )
+    IF ( Found ) THEN
+      nlen = LEN_TRIM(eq)
+      DO j=1,Model % NumberOFEquations
+        ActiveSolvers => ListGetIntegerArray( Model % Equations(j) % Values, &
+            'Active Solvers', Found )
+        IF ( Found ) THEN
+          DO k=1,SIZE(ActiveSolvers)
+            IF ( ActiveSolvers(k) == Solver_ind ) THEN
+              CALL ListAddLogical( Model % Equations(j) % Values, eq(1:nlen), .TRUE. )
+              EXIT
+            END IF
+          END DO
+        END IF
+      END DO
+    END IF
+
+    Solver % Mesh => Mesh
+    Model % Solver => Solver
+    CALL AddEquationBasics( Solver, eq, Transient = .FALSE.)
+    CALL AddEquationSolution( Solver, Transient = .FALSE.)
+
+    CALL Info(Caller,'Executing solver '//I2S(Solver_ind)//' within ViewFactors!,Level=10')
+    CALL SingleSolver( Model, Solver, 0.0_dp, .FALSE. )
+
+    CALL Info(Caller,'Execution of mapping solver done',Level=12)
+
+!------------------------------------------------------------------------------
+  END SUBROUTINE AddAndExecuteSingleSolver
+!------------------------------------------------------------------------------
+
+
+
+!------------------------------------------------------------------------------
+!> Thin wrapper around ParallelInit() so TYPE(ParEnv_t) stays out of the
+!> PROGRAM specification section (avoids parser confusion near INTERFACE).
+!------------------------------------------------------------------------------
+   SUBROUTINE InitMPI()
+     TYPE(ParEnv_t), POINTER :: penv
+     CHARACTER(LEN=4) :: val
+     INTEGER :: vlen, vstat
+     ! When spawned from within ElmerSolver via SystemCommand, the subprocess
+     ! inherits the parent's PMI/PMIx environment, which can cause MPI_Init to
+     ! hang waiting for a rendezvous that never comes.  The caller sets
+     ! ELMER_NO_MPI=1 to request serial-only operation in this case.
+     CALL GET_ENVIRONMENT_VARIABLE('ELMER_NO_MPI', val, vlen, vstat)
+     IF (vstat == 0 .AND. vlen > 0) THEN
+       ParEnv % MyPE = 0
+       ParEnv % PEs  = 1
+       ParEnv % ActiveComm = 0
+       ParEnv % ExternalInit = .FALSE.
+       MPIInitDone = .FALSE.
+     ELSE
+       penv => ParallelInit()
+       MPIInitDone = .TRUE.
+     END IF
+   END SUBROUTINE InitMPI
+
+!------------------------------------------------------------------------------
+   SUBROUTINE InitModel(Model,Mesh,RadSolver)
 !------------------------------------------------------------------------------
      TYPE(Model_t), POINTER :: Model
      TYPE(Mesh_t),  POINTER :: Mesh
+     TYPE(Solver_t), POINTER :: RadSolver
 !------------------------------------------------------------------------------
      INTEGER :: i
      TYPE(Solver_t), POINTER  :: Solver
@@ -496,21 +800,77 @@ CONTAINS
      Model => LoadModel( ModelName,.FALSE.,1,0 )
      CurrentModel => Model
 !------------------------------------------------------------------------------
-          
-     Mesh => Null()
+
+     Mesh => NULL()
+     RadSolver => NULL()
+
      DO i=1,Model % NumberOfSolvers
        Solver => Model % Solvers(i)
        Radiation = ListGetLogical( Solver % Values, 'Radiation Solver', Found )
        IF ( Radiation ) THEN
+         CALL Info(Caller,'Radiation treated by solver '//I2S(i),Level=10)
          Mesh => Solver % Mesh
          Model % Solver => Solver
+         RadSolver => Solver
          EXIT
        ENDIF
      END DO
-     
+
      IF ( .NOT. ASSOCIATED(Mesh) ) THEN
        CALL Fatal(Caller,'No heat equation definition. Cannot compute factors.')
      END IF
+
+     ! Factor files go to the directory of the mesh on disk, i.e. that of the finest level.
+     MeshDirName = Mesh % Name
+
+     ! Radiation may be resolved on a coarser mesh of the "Mesh Levels" hierarchy
+     ! than the heat equation. Then the factors are computed for that mesh.
+     BLOCK
+       INTEGER :: RadLevel, j
+       FactorsSuffix = ''
+
+       ! Radiation may be resolved on an independent mesh. Then the view factors are
+       ! computed for that mesh and saved in its directory.
+       str = ListGetString( RadSolver % Values,'Radiation Mesh',Found )
+       IF( Found .AND. .NOT. DoRadiators ) THEN
+         Mesh => LoadMesh2( Model, OutputPath, TRIM(OutputPath)//'/'//str, .FALSE., 1, 0 )
+         IF(.NOT. ASSOCIATED(Mesh)) CALL Fatal(Caller,'Could not load radiation mesh: '//str)
+         Mesh % Name = str
+         MeshDirName = str
+         RadSolver % Mesh => Mesh
+         CALL Info(Caller,'Computing view factors for radiation mesh "'//str//'" with '//&
+             I2S(Mesh % NumberOfBoundaryElements)//' boundary elements',Level=5)
+       END IF
+
+       RadLevel = ListGetInteger( RadSolver % Values,'Radiation Relative Mesh Level',Found )
+       IF( Found .AND. RadLevel < 0 ) THEN
+         ! Radiator factors are resolved on the finer mesh anyways.
+         IF( .NOT. DoRadiators ) THEN
+           DO j=-1,RadLevel,-1
+             IF(.NOT. ASSOCIATED(Mesh % Parent)) THEN
+               CALL Fatal(Caller,'Could not find radiation relative mesh level: '//I2S(RadLevel))
+             END IF
+             Mesh => Mesh % Parent
+           END DO
+           CALL Info(Caller,'Computing factors for relative mesh level '//I2S(RadLevel)//&
+               ' with '//I2S(Mesh % NumberOfBoundaryElements)//' boundary elements',Level=5)
+           RadSolver % Mesh => Mesh
+         END IF
+
+         ! Files are named by the mesh level, the mesh on disk being level 1.
+         BLOCK
+           TYPE(Mesh_t), POINTER :: pMesh
+           j = 1
+           pMesh => Mesh
+           DO WHILE( ASSOCIATED(pMesh % Parent) )
+             j = j + 1
+             pMesh => pMesh % Parent
+           END DO
+           FactorsSuffix = 'L'//I2S(j)
+         END BLOCK
+       END IF
+     END BLOCK
+
 !------------------------------------------------------------------------------
    END SUBROUTINE InitModel
 !------------------------------------------------------------------------------
@@ -533,8 +893,15 @@ CONTAINS
        END  IF
      END IF
 
-     IF ( NoArgs>1 ) THEN
+     ! A single argument is the sif to read.  Without this it fell through to
+     ! ELMERSOLVER_STARTINFO and the name given on the command line was
+     ! silently ignored, so "ViewFactors a.sif" and "ViewFactors b.sif" both
+     ! computed whichever case STARTINFO happened to name -- wrong, and quiet
+     ! about it.  "-radiators" on its own is a flag, not a model name.
+     IF ( NoArgs > 1 ) THEN
        CALL GET_COMMAND_ARGUMENT(NoArgs, ModelName)
+     ELSE IF ( NoArgs == 1 .AND. .NOT. DoRadiators ) THEN
+       CONTINUE                       ! ModelName already holds the argument
      ELSE
        OPEN( 1,file='ELMERSOLVER_STARTINFO', STATUS='OLD', IOSTAT=iostat )
        IF( iostat /= 0 ) THEN
@@ -574,26 +941,25 @@ CONTAINS
 !------------------------------------------------------------------------------
 
 
-   ! Provide useful information on the boundary-to-boundary view factors that is
-   ! obtained as the area-weigted average of elemental view factor sums.
-   !-----------------------------------------------------------------------------
+!------------------------------------------------------------------------------
+! Provide useful information on the boundary-to-boundary view factors that is
+! obtained as the area-weigted average of elemental view factor sums.
+! In case of radiators provide summed up radiator-to-boundary factors.
 !------------------------------------------------------------------------------
    SUBROUTINE ViewFactorsLumping()
 !------------------------------------------------------------------------------
-     INTEGER :: i,j,k,m,MaxRadBC,bc_id
+     INTEGER :: i,j,k,m,MaxRadBC,bc_id,NoRows
      INTEGER, ALLOCATABLE :: BCNumbering(:), VFPerm(:)
      REAL(KIND=dp), ALLOCATABLE :: LumpedVF(:,:), LumpedAreas(:)
 !------------------------------------------------------------------------------
 
-     CALL Info(Caller,'Printing some lumped information of view factors')
-      
      ALLOCATE(BCNumbering(Model % NumberOfBCs),VFPerm(N))
      BCNumbering = 0
      VFPerm = 0
-              
+
      DO i=1,N
        Element => RadElements(i)
-       bc_id = GetBCId( Element ) 
+       bc_id = GetBCId( Element )
        IF(bc_id < 0 .OR. bc_id > Model % NumberOfBCs) THEN
          CALL Warn(Caller,'BC index out of bounds: '//I2S(bc_id))
          CYCLE
@@ -609,60 +975,82 @@ CONTAINS
          j = j+1
          BCNumbering(i) = j
          CALL Info(Caller,'BC '//I2S(i)//' with '//I2S(m)//' elems perm: '//I2S(j))
-       END IF         
+       END IF
      END DO
      MaxRadBC = j
 
      DO i=1,N
        VFPerm(i) = BCNumbering(VFPerm(i))
      END DO
-       
-     ALLOCATE(LumpedVF(MaxRadBC,MaxRadBC),LumpedAreas(MaxRadBC))
-     LumpedVF = 0.0_dp
-     LumpedAreas = 0.0_dp
-       
-     DO i=1,N
-       IF(VFPerm(i) > 0) THEN
-         LumpedAreas(VFPerm(i)) = LumpedAreas(VFPerm(i)) + Areas(i)
-       END IF
-     END DO
-         
-     CALL Info(Caller,'Lumped areas:')
-     WRITE(Message,*) LumpedAreas(:)
-     CALL Info(Caller, Message ) 
-       
-     DO i=1,N
-       DO j=1,N
-         k = (i-1)*N+j
-         LumpedVF(VFPerm(i),VFPerm(j)) = LumpedVF(VFPerm(i),VFPerm(j)) + Areas(i) * Factors(k)
-       END DO
-     END DO
-     DO i=1,MaxRadBC
-       DO j=1,MaxRadBC
-         LumpedVF(i,j) = LumpedVF(i,j) / LumpedAreas(i)
-       END DO
-     END DO
 
-     CALL Info(Caller,'Lumped View Factor Matrix:')
-     DO i=1,MaxRadBC 
+     IF(DoRadiators) THEN
+       CALL Info(Caller,'Printing lumped information on radiator factors')
+       NoRows = NofRadiators
+       ALLOCATE(LumpedVF(NoRows,MaxRadBC))
+       LumpedVF = 0.0_dp
+
+       DO i=1,NoRows
+         DO j=1,N
+           k = (i-1)*N+j
+           IF( VFPerm(j) > 0) THEN
+             LumpedVF(i,VFPerm(j)) = LumpedVF(i,VFPerm(j)) + Factors(k)
+           END IF
+         END DO
+       END DO
+       CALL Info(Caller,'Lumped Radiator Matrix:')
+     ELSE
+       CALL Info(Caller,'Printing lumped information of view factors')
+       NoRows = MaxRadBC
+       ALLOCATE(LumpedVF(MaxRadBC,MaxRadBC),LumpedAreas(MaxRadBC))
+       LumpedVF = 0.0_dp
+       LumpedAreas = 0.0_dp
+
+       DO i=1,N
+         IF(VFPerm(i) > 0) THEN
+           LumpedAreas(VFPerm(i)) = LumpedAreas(VFPerm(i)) + Areas(i)
+         END IF
+       END DO
+
+       CALL Info(Caller,'Lumped areas:')
+       WRITE(Message,*) LumpedAreas(:)
+       CALL Info(Caller, Message )
+
+       DO i=1,N
+         DO j=1,N
+           k = (i-1)*N+j
+           IF( VFPerm(i) > 0 .AND. VFPerm(j) > 0) THEN
+             LumpedVF(VFPerm(i),VFPerm(j)) = LumpedVF(VFPerm(i),VFPerm(j)) + Areas(i) * Factors(k)
+           END IF
+         END DO
+       END DO
+
+       DO i=1,MaxRadBC
+         DO j=1,MaxRadBC
+           LumpedVF(i,j) = LumpedVF(i,j) / LumpedAreas(i)
+         END DO
+       END DO
+       CALL Info(Caller,'Lumped View Factor Matrix:')
+     END IF
+
+     DO i=1,NoRows
        WRITE(Message,*) LumpedVF(i,:)
-       CALL Info(Caller, Message ) 
+       CALL Info(Caller, Message )
      END DO
 !------------------------------------------------------------------------------
    END SUBROUTINE ViewFactorsLumping
 !------------------------------------------------------------------------------
 
 
-     
-!> View factors are normalized in order to improve the numerical accuracy. With 
-!> normalization it is ensured that all boundary elements see exactly half 
-!> space. 
+
+!> View factors are normalized in order to improve the numerical accuracy. With
+!> normalization it is ensured that all boundary elements see exactly half
+!> space.
 !------------------------------------------------------------------------------
    SUBROUTINE NormalizeFactors( Model, DoRadiators, NofRadiators, &
                     N, Factors, RadiationOpen )
      IMPLICIT NONE
 !------------------------------------------------------------------------------
-     TYPE(Model_t), POINTER :: Model
+     TYPE(Model_t) :: Model
      INTEGER :: NofRadiators, N
      REAL(KIND=dp)  :: Factors(:)
      LOGICAL :: DoRadiators, RadiationOpen
@@ -702,27 +1090,27 @@ CONTAINS
      itmax = 20
      it = 0
      cum = 0.0_dp
-        
+
 !------------------------------------------------------------------------------
 !    First force the matrix (before dividing by area) to be symmetric
 !------------------------------------------------------------------------------
-        
+
 !$omp parallel do private(s,si,sj,li,lj,i,j)
      DO i=1,n
        DO j=i,n
          si = Areas(i) * Factors((i-1)*n+j)
          sj = Areas(j) * Factors((j-1)*n+i)
 
-         li = (ABS(si) < HUGE(si)) 
-         lj = (ABS(sj) < HUGE(sj)) 
+         li = (ABS(si) < HUGE(si))
+         lj = (ABS(sj) < HUGE(sj))
 
-         IF(li .AND. lj) THEN 
+         IF(li .AND. lj) THEN
            s = (si+sj)/2.0
          ELSE IF(li) THEN
            s = si
          ELSE IF(lj) THEN
            s = sj
-         ELSE 
+         ELSE
            s = 0.0
          END IF
 
@@ -738,7 +1126,7 @@ CONTAINS
 !    tricks...)
 !------------------------------------------------------------------------------
      IF(.NOT. RadiationOpen ) THEN
-       
+
        ALLOCATE( RHS(n),SOL(n),PSOL(n),Jdiag(n),Jacobian(n,n),STAT=istat )
        IF ( istat /= 0 ) THEN
          CALL Fatal( Caller,'Memory allocation error in NormalizeFactors for RHS etc.' )
@@ -746,7 +1134,7 @@ CONTAINS
 
        SOL = 1.0_dp
        cum = 1.0_dp
-       
+
        DO it=1,itmax
 !$omp parallel do private(cum,i,j)
          DO i=1,n
@@ -759,31 +1147,37 @@ CONTAINS
          END DO
 !$omp end parallel do
 
-         cum = SUM( RHS*RHS/Areas ) / n
-            
+         cum = SUM( RHS*RHS/Areas(1:n) ) / n
+
          WRITE (Message,'(A,ES12.3)') &
              'Normalization iteration '//I2S(it)//': ',cum;
          CALL Info( Caller,Message, Level=3 );
-            
+
          IF ( cum <= eps ) EXIT
-         
+
+!------------------------------------------------------------------------------
+!    The Jacobian J = diag(S)F + diag(FS) is not symmetric. With dS = diag(S)y
+!    solve instead J diag(S) y = RHS, where J diag(S) = diag(S)Fdiag(S) +
+!    diag(S*(FS)) is symmetric and diagonally dominant, i.e. suitable for CG.
+!------------------------------------------------------------------------------
 !$omp parallel do private(i,j)
          DO i=1,n
            DO j=1,n
-             Jacobian(i,j) = Factors((i-1)*n+j) * SOL(i)
+             Jacobian(i,j) = Factors((i-1)*n+j) * SOL(i) * SOL(j)
            END DO
            DO j=1,n
-             Jacobian(i,i) = Jacobian(i,i) + Factors((i-1)*n+j) * SOL(j)
+             Jacobian(i,i) = Jacobian(i,i) + Factors((i-1)*n+j) * SOL(i) * SOL(j)
            END DO
            Jdiag(i) = 1._dp / Jacobian(i,i)
          END DO
 !$omp end parallel do
 
          PSOL = SOL
+         SOL = 0.0_dp
          CALL IterSolv( n,SOL,RHS )
-         SOL = PSOL + SOL
+         SOL = PSOL + PSOL*SOL
        END DO
-          
+
 !------------------------------------------------------------------------------
 !    Normalize the factors and (re)divide by areas
 !------------------------------------------------------------------------------
@@ -809,7 +1203,7 @@ CONTAINS
 !------------------------------------------------------------------------------
 
 !------------------------------------------------------------------------------
-   SUBROUTINE MirrorMesh(Mesh,c,Plane )
+   SUBROUTINE MirrorMesh(Mesh,c,Plane,NoDoubles)
 !------------------------------------------------------------------------------
      IMPLICIT NONE
 
@@ -817,10 +1211,14 @@ CONTAINS
      TYPE(Mesh_t) :: Mesh
      INTEGER :: c
      REAL(KIND=dp) :: Plane
+     LOGICAL :: NoDoubles
 !------------------------------------------------------------------------------
      TYPE(Element_t), POINTER :: el(:)
-     INTEGER :: i,j,ne, nd, nn, nb, nv
+     INTEGER :: i,j,ne, nd, nn, nb, nv, ns, nd2
      REAL(KIND=dp), POINTER :: ox(:), oy(:), oz(:)
+     INTEGER, ALLOCATABLE :: SymPerm(:)
+     LOGICAL, ALLOCATABLE :: SymNode(:)
+     REAL(KIND=dp) :: Eps
 !------------------------------------------------------------------------------
 
      nv  = Mesh % NumberOfBulkElements
@@ -831,42 +1229,93 @@ CONTAINS
      ox => Mesh % Nodes % x
      oy => Mesh % Nodes % y
      oz => Mesh % Nodes % z
-     ALLOCATE(Mesh % Nodes % x(2*nd), Mesh % Nodes % y(2*nd), Mesh % Nodes % z(2*nd), STAT=istat )
+
+     CALL Info('MirrorMesh','Mirroring mesh aroud axsis: '//I2S(c),Level=12)
+
+     ! Mirroring is easier when we don't need to eliminate the double nodes at the symmetry axis.
+     ! However, if we don't eliminate them, the shadow mesh inverstigation fails to recognize
+     ! continuity of elements over symmetry axis as they do not share any node.
+     ! Hence this flag could save some resources.
+     !---------------------------------------------------------------------------------------
+     IF(NoDoubles) THEN
+       ALLOCATE(SymNode(nd),SymPerm(nd))
+       SymNode = .FALSE.
+       Eps = 1.0d-8
+       SELECT CASE(c)
+       CASE(1,2)
+         SymNode = ( ABS( ox(1:nd) - Plane) < eps )
+       CASE(3,4)
+         SymNode = ( ABS( oy(1:nd) - Plane) < eps )
+       CASE(5,6)
+         SymNode = ( ABS( oz(1:nd) - Plane) < eps )
+       END SELECT
+
+       ns = COUNT(SymNode)
+       nd2 = nd - ns
+
+       j = nd
+       DO i=1,nd
+         IF(SymNode(i)) THEN
+           SymPerm(i) = i
+         ELSE
+           j = j+1
+           SymPerm(i) = j
+         END IF
+       END DO
+
+       CALL Info(Caller,'Number of symmetry nodes to eliminate: '//I2S(ns))
+     ELSE
+       nd2 = nd
+     END IF
+
+     ALLOCATE(Mesh % Nodes % x(nd+nd2), Mesh % Nodes % y(nd+nd2), Mesh % Nodes % z(nd+nd2), STAT=istat )
      IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation for MirroMesh nodes.')
 
-       
+
      DO i=1,nd
        Mesh % Nodes % x(i) = ox(i)
        Mesh % Nodes % y(i) = oy(i)
        Mesh % Nodes % z(i) = oz(i)
+
+       IF(NoDoubles) THEN
+         j = SymPerm(i)
+         IF(j==i) CYCLE
+       ELSE
+         j = i+nd
+       END IF
+
        SELECT CASE(c)
        CASE(1,2)
-         Mesh % Nodes % x(i+nd) = 2*Plane - ox(i)
-         Mesh % Nodes % y(i+nd) = oy(i)
-         Mesh % Nodes % z(i+nd) = oz(i)
+         Mesh % Nodes % x(j) = 2*Plane - ox(i)
+         Mesh % Nodes % y(j) = oy(i)
+         Mesh % Nodes % z(j) = oz(i)
        CASE(3,4)
-         Mesh % Nodes % x(i+nd) = ox(i)
-         Mesh % Nodes % y(i+nd) = 2*Plane - oy(i)
-         Mesh % Nodes % z(i+nd) = oz(i)
+         Mesh % Nodes % x(j) = ox(i)
+         Mesh % Nodes % y(j) = 2*Plane - oy(i)
+         Mesh % Nodes % z(j) = oz(i)
        CASE(5,6)
-         Mesh % Nodes % x(i+nd) = ox(i)
-         Mesh % Nodes % y(i+nd) = oy(i)
-         Mesh % Nodes % z(i+nd) = 2*Plane - oz(i)
+         Mesh % Nodes % x(j) = ox(i)
+         Mesh % Nodes % y(j) = oy(i)
+         Mesh % Nodes % z(j) = 2*Plane - oz(i)
        END SELECT
      END DO
 
      el => Mesh % Elements
      ALLOCATE(Mesh % Elements(2*ne), STAT=istat)
      IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation for MirroMesh elements.')
-     
+
      DO i=1,nv
        Mesh % Elements(i)    = el(i)
        Mesh % Elements(i+nv) = el(i)
        nn = el(i) % Type % NumberOfNodes
        ALLOCATE(Mesh % Elements(i+nv) % NodeIndexes(nn),STAT=istat)
        IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation for MirroMesh node indexes.')
-       
-       Mesh % Elements(i+nv) % NodeIndexes = el(i) % NodeIndexes+nd
+
+       IF(NoDoubles) THEN
+         Mesh % Elements(i+nv) % NodeIndexes = SymPerm(el(i) % NodeIndexes)
+       ELSE
+         Mesh % Elements(i+nv) % NodeIndexes = el(i) % NodeIndexes+nd
+       END IF
        Mesh % Elements(i+nv) % ElementIndex = i+nv
      END DO
 
@@ -875,10 +1324,14 @@ CONTAINS
        Mesh % Elements(j)    = el(i)
        Mesh % Elements(j+nb) = el(i)
        nn = el(i) % TYPE % NumberOfNodes
-       
+
        ALLOCATE(Mesh % Elements(j+nb) % NodeIndexes(nn),STAT=istat)
-       IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation for MirroMesh NodeIndexes.')         
-       Mesh % Elements(j+nb) % NodeIndexes = el(i) % NodeIndexes+nd
+       IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation for MirroMesh NodeIndexes.')
+       IF(NoDoubles) THEN
+         Mesh % Elements(j+nb) % NodeIndexes = SymPerm(el(i) % NodeIndexes)
+       ELSE
+         Mesh % Elements(j+nb) % NodeIndexes = el(i) % NodeIndexes+nd
+       END IF
 
        ALLOCATE(Mesh % Elements(j) % BoundaryInfo)
        Mesh % Elements(j) % BoundaryInfo    = el(i) % BoundaryInfo
@@ -899,7 +1352,7 @@ CONTAINS
 
      DEALLOCATE(ox,oy,oz)
 
-     Mesh % NumberOfNodes = 2*nd
+     Mesh % NumberOfNodes = nd + nd2
      Mesh % NumberOfBulkElements = 2*Mesh % NumberOfBulkElements
      Mesh % NumberOfBoundaryElements = 2*Mesh % NumberOfBoundaryElements
 
@@ -912,14 +1365,17 @@ CONTAINS
 
 
 !------------------------------------------------------------------------------
-   SUBROUTINE SymmetryDuplication(Mesh)
+   SUBROUTINE SymmetryDuplication(Mesh,NSymmetry)
 !------------------------------------------------------------------------------
      TYPE(Mesh_t) :: Mesh
+     INTEGER, OPTIONAL :: NSymmetry
 !------------------------------------------------------------------------------
      REAL(KIND=dp) :: Plane
      INTEGER :: i
-     LOGICAL :: Found, GotIt
+     LOGICAL :: Found, GotIt, NoDoubles
 !------------------------------------------------------------------------------
+     IF(PRESENT(NSymmetry)) Nsymmetry = 0
+
      DO i=1,6
        SELECT CASE(i)
        CASE(1)
@@ -941,9 +1397,12 @@ CONTAINS
 
        IF(.NOT. Found ) CYCLE
 
+       NoDoubles = ListGetLogical( Params,'Viewfactor Symmetry Eliminate Nodes', GotIt )
+
        CALL Info(Caller,'Duplicating mesh in coordinate direction: '//I2S((i+1)/2))
-       
-       CALL MirrorMesh(Mesh, i, Plane)
+       IF(PRESENT(NSymmetry)) NSymmetry = NSymmetry + 1
+
+       CALL MirrorMesh(Mesh, i, Plane, NoDoubles )
      END DO
 !------------------------------------------------------------------------------
    END SUBROUTINE SymmetryDuplication
@@ -982,7 +1441,7 @@ CONTAINS
        IF(.NOT.Found) CYCLE
 
        CALL Info(Caller,'Symmetry reduction in coordinate direction: '//I2S((l+1)/2))
-       
+
        k = 0
        IF (DoRadiators) THEN
          m = NofRadiators
@@ -1006,15 +1465,14 @@ CONTAINS
 !------------------------------------------------------------------------------
    FUNCTION DirectedNormalVector(Element, Nrm) RESULT(dir)
 !------------------------------------------------------------------------------
-     TYPE(Element_t), POINTER :: Element
+     TYPE(Element_t) :: Element
      REAL(KIND=dp) :: Nrm(3), dir
 !------------------------------------------------------------------------------
      ! normal direction
      !-----------------
      REAL(KIND=dp) :: Normal_in, Nrm2(3), r1(3), r2(3)
      LOGICAL :: Lrad, Rrad
-     INTEGER :: Lnode,Rnode,Lbody,Rbody,RadBody
-
+     INTEGER :: Lnode,Rnode,Lbody,Rbody,RadBody,Inode,BCId,Lid,Rid
      LOGICAL :: GotIt
 
      TYPE(ValueList_t), POINTER :: BC
@@ -1022,7 +1480,15 @@ CONTAINS
      CALL GetParentInfo(Element % BoundaryInfo % Left,  Element, Lbody, Lnode, Lrad)
      CALL GetParentInfo(Element % BoundaryInfo % Right, Element, Rbody, Rnode, Rrad)
 
-     BC => GetBC()
+     BC => GetBC( Element )
+
+     ! Surface meshes without parent elements (e.g. an independent radiation mesh):
+     ! the normal given by the node ordering points to the radiating side.
+     IF( Lnode <= 0 .AND. Rnode <= 0 ) THEN
+       dir = 1.0_dp
+       IF( GetLogical( BC,'Radiation Normal Flip',GotIt ) ) dir = -1.0_dp
+       RETURN
+     END IF
 
      RadBody = GetInteger( BC, 'Radiation Target Body',GotIt )
      IF ( .NOT. GotIt ) RadBody = GetInteger( BC, 'Normal Target Body',GotIt )
@@ -1046,20 +1512,43 @@ CONTAINS
 
      IF ( RadBody < 0 ) RadBody = 0
      IF ( RadBody>0 .AND. (RadBody /= Rbody .AND. RadBody /= Lbody) ) THEN
-       CALL Error( Caller, 'Inconsistent direction information (Radiation Target Body)' )
-       Message = 'Radiation Target: '//I2S(RadBody)//' Left, Right: '//&
-                    I2S(Lbody)//I2S(Rbody)
-       CALL Fatal( Caller, Message )
+       BcId = GetBCId( Element )
+       Message = 'BC: '//I2S(BCId)//', Target: '//I2S(RadBody)//', Left: '//I2S(Lbody)//', Right: '//I2S(Rbody)
+       CALL Error( Caller, Message )
+       Lid = 0; Rid = 0
+       IF( ASSOCIATED( Element % BoundaryInfo % Left ) ) THEN
+         Lid = Element % BoundaryInfo % Left % ElementIndex
+       END IF
+       IF( ASSOCIATED( Element % BoundaryInfo % Right ) ) THEN
+         Rid = Element % BoundaryInfo % Right % ElementIndex
+       END IF
+       CALL Error( Caller, 'Element: '//I2S(Element % ElementIndex)//&
+           ', Parent Elements: '//I2S(Lid)//', '//I2S(Rid) )
+       CALL Fatal( Caller, 'Inconsistent direction information (Radiation Target Body)' )
      END IF
-     
-     IF ( Lnode<=0 .OR. (RadBody>0 .AND. RadBody==Rbody) ) Lnode = Rnode
+
+     IF ( Lnode<=0 .OR. (RadBody>0 .AND. RadBody==Rbody) ) THEN
+       Inode = Lnode
+       Lnode = Rnode
+       Rnode = Inode
+     END IF
      Normal_in = -1.0
      IF ( RadBody <= 0 ) Normal_in = 1.0
-              
+
+     ! All the above complicated stuff has been done to provide a "Lnode" that is in the body where
+     ! we are radiating to. However, if we have mesh deformation it is more reliable to use the
+     ! body that is radiating as it probably more rigid. So here we do the swap.
+     IF(Lnode > 0 .AND. Rnode > 0 ) THEN
+       Lnode = Rnode
+       Normal_in = -Normal_in
+     END IF
+
+     ! The center of the boundary element
      r1(1) = SUM(ElementNodes % x)/k
      r1(2) = SUM(ElementNodes % y)/k
      r1(3) = SUM(ElementNodes % z)/k
 
+     ! A presentative node of the radiation body
      r2(1) = Mesh % Nodes % x(Lnode)
      r2(2) = Mesh % Nodes % y(Lnode)
      r2(3) = Mesh % Nodes % z(Lnode)
@@ -1070,14 +1559,14 @@ CONTAINS
 !------------------------------------------------------------------------------
    END FUNCTION DirectedNormalVector
 !------------------------------------------------------------------------------
-         
+
 !------------------------------------------------------------------------------
    FUNCTION CheckShadowMeshGiven() RESULT(RT_Mesh)
 !------------------------------------------------------------------------------
      TYPE(Mesh_t), POINTER :: RT_Mesh
 !------------------------------------------------------------------------------
-     INTEGER :: j
-     LOGICAL  :: UseShadowMesh
+     INTEGER :: j,i0
+     LOGICAL :: UseShadowMesh, BoundaryOnly
      CHARACTER(256) :: ShadowMeshName
 !------------------------------------------------------------------------------
      RT_Mesh => Null()
@@ -1102,13 +1591,27 @@ CONTAINS
        ! are loaded.
        ! -------------------------------------------------------------------------------
        IF ( UseShadowMesh ) THEN
-         RT_Mesh =>  LoadMesh2( Model, "./", ShadowMeshName, .TRUE., ParEnv % PEs, ParEnv % MyPE )
-         RT_Mesh % NumberOfBulkElements = RT_Mesh % NumberOfBoundaryElements
+         BoundaryOnly = .NOT. DoMapping
+         ! Load as non-distributed (1,0) so every MPI rank gets the complete
+         ! shadow mesh independently — all ranks need it for ray testing.
+         RT_Mesh => LoadMesh2( Model, "./", ShadowMeshName, BoundaryOnly, 1, 0 )
+
+         ! For the shading mesh we will do rigid mesh mapping also if we use internal mapping
+         ! since for this coarse mesh the mapping has not been performed.
+         IF( DoMapping .OR. GetLogical( Model % Simulation,'Internal Rigid Mesh Mapping', Found ) ) THEN
+           Model % Mesh => RT_Mesh
+           CALL RigidMeshMapping( Model, RT_Mesh, .TRUE. )
+           Model % Mesh => Mesh
+         END IF
+
+         CALL SymmetryDuplication(RT_Mesh)
+
+         i0 = RT_Mesh % NumberOfBulkElements
          j = 0
          DO i=1,RT_Mesh % NumberOfBoundaryElements
-           IF ( RadiationBC(RT_Mesh % Elements(i) % BoundaryInfo % Constraint) ) THEN
+           IF ( RadiationBC(RT_Mesh % Elements(i0+i) % BoundaryInfo % Constraint) ) THEN
              j=j+1
-             RT_Mesh % Elements(j) = RT_Mesh % Elements(i)
+             RT_Mesh % Elements(j) = RT_Mesh % Elements(i0+i)
            END IF
          END DO
          RT_Mesh % NumberOfBulkElements = j
@@ -1138,14 +1641,14 @@ CONTAINS
      DO i=1,Ni
        s = 0.0_dp
        DO j=1,N
-         IF(Factors((i-1)*N+j) < MinFactor) Factors((i-1)*N+j) = 0.0d0         
+         IF(Factors((i-1)*N+j) < MinFactor) Factors((i-1)*N+j) = 0.0d0
          s = s + Factors((i-1)*N+j)
        END DO
-         
+
        IF( .NOT. RadiationOpen .AND. s < 0.5 ) nprob = nprob + 1
 
        IF(i == 1) THEN
-         Fmin = s 
+         Fmin = s
          Fmax = s
          k = 1
        ELSE
@@ -1159,8 +1662,8 @@ CONTAINS
        j = CEILING(100*s)
        j = MIN(100,MAX(1,j))
        VF_cohorts(j) = VF_cohorts(j) + 1
-         
-       Fave = Fave + s         
+
+       Fave = Fave + s
      END DO
      Fave = Fave / Ni
 
@@ -1174,10 +1677,10 @@ CONTAINS
      CALL Info( Caller, Message )
      IF(nprob>0) CALL info( Caller, 'Number of rowsums below 0.5 is: '&
          //I2S(nprob)//' (out of '//I2S(n)//')')
-     
+
      IF( InfoActive(10) ) THEN
        ! Report on the most problematic element which has too small viewfactors.
-       IF( Fmin < 0.5 .AND. .NOT. RadiationOpen ) THEN
+       IF( Fmin < 0.5 .AND. .NOT. RadiationOpen .OR. InfoActive(20) ) THEN
          Element => RadElements(k)
          j = Element % ElementIndex - Model % Mesh % NumberOfBulkElements
          CALL Info( Caller,'Location of minimum rowsum '//I2S(k)//' element '//I2S(j))
@@ -1185,12 +1688,12 @@ CONTAINS
          PRINT *,'X coord:',model % nodes % x(element % nodeindexes)
          PRINT *,'Y coord:',model % nodes % y(element % nodeindexes)
          PRINT *,'Z coord:',model % nodes % z(element % nodeindexes)
-         DO i=1,3
+         DO i=1,SIZE(element % nodeindexes)
            j = element % nodeindexes(i)
            PRINT *,'r:',sqrt(model % nodes % x(j)**2 + model % nodes % y(j)**2 + model % nodes % z(j)**2)
          END DO
        END IF
-       
+
        DO i=1,100
          j = VF_cohorts(i)
          IF(j==0) CYCLE
@@ -1208,7 +1711,7 @@ CONTAINS
      REAL(KIND=dP) :: Factors(:)
 !------------------------------------------------------------------------------
      INTEGER :: i
-     REAL(KIND=dp) :: s, Fmin,Fmax 
+     REAL(KIND=dp) :: s, Fmin,Fmax
 !------------------------------------------------------------------------------
 
      Fmin = HUGE(Fmin); Fmax = 0
@@ -1220,19 +1723,19 @@ CONTAINS
        Fmin = MIN(Fmin,s)
        Fmax = MAX(Fmax,s)
      END DO
-       
+
      CALL Info( Caller, ' ', Level=3 )
      CALL info( Caller, 'Viewfactors/Radiator factors after manipulation: ')
      WRITE( Message,'(A,ES12.3)') 'Minimum row sum: ',Fmin
      CALL Info( Caller, Message )
      WRITE( Message,'(A,ES12.3)') 'Maximum row sum: ',Fmax
      CALL Info( Caller, Message )
-     IF( Fmax > 1.001 ) THEN
+     IF( Fmax > 1.001d0 ) THEN
        CALL Warn(Caller,'Rowsum of view factors/radiator factors should not be larger than one!')
      END IF
      IF( Fmin < 0.999_dp ) THEN
        ! For open BCs the view factor sum may be much less than one, otherwise not.
-       IF(.NOT. ListCheckPresentAnyBC( Model,'Radiation Boundary Open') ) THEN          
+       IF(.NOT. ListCheckPresentAnyBC( Model,'Radiation Boundary Open') ) THEN
          CALL Warn(Caller,'Rowsum of view factors should not be smaller than one!')
        END IF
      END IF
@@ -1254,7 +1757,7 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
      INTEGER :: i,j,t
      LOGICAL :: Found
      TYPE(ValueList_t), POINTER :: BC
-     CHARACTER(:), ALLOCATABLE :: RadiationFlag
+     CHARACTER(:), ALLOCATABLE :: str
 !------------------------------------------------------------------------------
      RadiationSurf = 0
      RadiationOpen = .FALSE.
@@ -1264,7 +1767,7 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
 
        BC => GetBC()
        IF ( .NOT. ASSOCIATED( BC ) ) CYCLE
-         
+
        IF ( DoRadiators ) THEN
          IF (GetLogical( BC, 'Radiator BC', Found )) THEN
            RadiationBC(GetBCId()) = .TRUE.
@@ -1274,8 +1777,8 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
            RadElements(RadiationSurf) = Mesh % Elements(j)
          END IF
        ELSE
-         RadiationFlag = GetString( BC, 'Radiation', Found )
-         IF ( Found .AND. RadiationFlag == 'diffuse gray' ) THEN
+         str = GetString( BC, 'Radiation', Found )
+         IF ( Found .AND. str == 'diffuse gray' ) THEN
            t = MAX(1, GetInteger( BC, 'Radiation Boundary', Found ))
            IF(t == RadiationBody) THEN
              RadiationBC(GetBCId()) = .TRUE.
@@ -1307,30 +1810,31 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
     LOGICAL, OPTIONAL :: ElimBBox
 !------------------------------------------------------------
     TYPE(Element_t), POINTER :: Element
-    INTEGER :: n,i,j,k,cnt,m,mActive
+    INTEGER :: n,i,j,k,l,cnt,m,mActive
     INTEGER, POINTER :: Ref(:)
     TYPE(ElementData_t), POINTER :: edata
     REAL(KIND=dp) :: minx, maxx, xeps
     LOGICAL :: SkipBBox
-    LOGICAL, ALLOCATABLE :: NodeAtBBox(:)
-    REAL(KIND=dp), POINTER :: pX(:)
+    LOGICAL, ALLOCATABLE :: NodeAtBBox(:,:)
+    REAL(KIND=dp), POINTER :: pX(:), pY(:)
+    REAL(KIND=dp), ALLOCATABLE :: pR(:)
 !------------------------------------------------------------
     IF ( .NOT. ASSOCIATED(Mesh) ) RETURN
-    
+
     n = Mesh % NumberOfBulkElements
     m = Mesh % NumberOfNodes
     nActive = n
-    
+
     ! Compact renumbering of nodes.
     ALLOCATE( Ref(m) )
     Ref = 0
-    
+
     ! We can save some extra time in checks when we eliminate the extremum elements
-    ! that form the bounding box. They can never be shadowing elements. 
+    ! that form the bounding box. They can never be shadowing elements.
     SkipBBox = .FALSE.
     IF(PRESENT(ElimBBox)) SkipBBox = ElimBBox
     IF(SkipBBox) THEN
-      ALLOCATE(NodeAtBBox(m))
+      ALLOCATE(NodeAtBBox(m,7))
       NodeAtBBox = .FALSE.
 
       ! Mark initial node list:
@@ -1338,67 +1842,108 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
         Element => Mesh % Elements(i)
         Ref(Element % NodeIndexes) = Ref(Element % NodeIndexes)+1
       END DO
-      
+
+      ! Assume cartesian BB
       DO i=1,3
         SELECT CASE(i)
         CASE ( 1 )
           pX => Mesh % Nodes % x
         CASE ( 2 )
           pX => Mesh % Nodes % y
-        CASE( 3 ) 
+        CASE( 3 )
           pX => Mesh % Nodes % z
         END SELECT
-        minx = MINVAL(pX,Ref>0) 
-        maxx = MAXVAL(pX,Ref>0) 
-        xeps = EPSILON(xeps) +  1.0e-8 * ( maxx - minx )
-        
-        WHERE(ABS(pX - minx) < xeps .OR. ABS(pX - maxx) < xeps ) 
-          NodeAtBBox = .TRUE.
+        minx = MINVAL(pX(1:m),Ref>0)
+        maxx = MAXVAL(pX(1:m),Ref>0)
+        xeps = EPSILON(xeps) +  1.0d-8 * ( maxx - minx )
+
+        ! Nodes need to be on the same boundary in order them to be applicable
+        ! for being at bounding box boundary.
+        WHERE(ABS(pX(1:m) - minx) < xeps)
+          NodeAtBBox(:,i) = .TRUE.
+        END WHERE
+        WHERE(ABS(pX(1:m) - maxx) < xeps)
+          NodeAtBBox(:,3+i) = .TRUE.
         END WHERE
       END DO
-      j = COUNT(NodeAtBBox)
-      CALL Info(Caller,'Number of nodes at bounding box surface: '//I2S(j))
-      
 
-      ! We skip the elements an bounding box boundaries from the active set. 
+#if 0
+      ! Assume cylindrical BB
+      ! We give it a shot without playing with keywords...
+      pX => Mesh % Nodes % x
+      pY => Mesh % Nodes % y
+
+      ALLOCATE(pR(m))
+      pR = SQRT(pX(1:m)**2+pY(1:m)**2)
+
+      maxx = MAXVAL(pR(1:m),Ref>0)
+      xeps = EPSILON(xeps) +  1.0d-8 * maxx
+
+      WHERE(ABS(pR - maxx) < xeps )
+        NodeAtBBox(:,7) = .TRUE.
+      END WHERE
+      DEALLOCATE(pR)
+#endif
+
+      IF(InfoActive(10)) THEN
+        DO i=1,7
+          j = COUNT(NodeAtBBox(:,i))
+          CALL Info(Caller,'Number of nodes at bounding box surface '//I2S(i)//': '//I2S(j))
+        END DO
+      END IF
+
+
+      ! We skip the elements at bounding box boundaries from the active set.
       nActive = 0
       DO i=1,n
         Element => Mesh % Elements(i)
         IF(SkipBBox .AND. Element % TYPE % ElementCode > 200 ) THEN
-          IF(ALL(NodeAtBBox(Element % NodeIndexes))) CYCLE
+          k = 0
+          DO j=1,6
+            IF(ALL(NodeAtBBox(Element % NodeIndexes,j))) k=k+1
+          END DO
+          IF(k>0) CYCLE
         END IF
         nActive = nActive + 1
       END DO
-      ! Set this to zero, next time the bounding box is not used. 
-      Ref = 0      
       IF(nActive < n) THEN
         CALL Info(Caller,'Number of shading elements: '//I2S(nActive)//' (vs. '//I2S(n)//')')
       END IF
+
+      ! Set this to zero, next time the bounding box is not used.
+      Ref = 0
     END IF
-    
+
     ALLOCATE( TYPE(nActive) )
     Type = 0
     cnt = 0
-    j = 0
+    l = 0
     DO i=1,n
       Element => Mesh % Elements(i)
       IF ( SkipBBox .AND. Element % TYPE % ElementCode > 200 ) THEN
-        IF(ALL(NodeAtBBox(Element % NodeIndexes))) CYCLE
+        k = 0
+        DO j=1,6
+          IF(ALL(NodeAtBBox(Element % NodeIndexes,j))) k=k+1
+        END DO
+        IF(k>0) CYCLE
       END IF
-      j = j+1
-      Element % ElementIndex = j
-      Type(j) = Element % Type % ElementCode
-      IF ( Type(j) == 101 ) cnt=cnt+1
+      l = l+1
+      Element % ElementIndex = l
+      Type(l) = Element % Type % ElementCode
+      IF ( Type(l) == 101 ) cnt=cnt+1
       Ref(Element % NodeIndexes) = Ref(Element % NodeIndexes)+1
     END DO
     mActive = COUNT(Ref>0)
     IF(mActive < m) THEN
       CALL Info(Caller,'Number of shading nodes: '//I2S(mActive)//' (vs. '//I2S(m)//')')
     END IF
+!    Mesh % NumberOfBulkElements = l
+
+
 
     IF ( .NOT.ALLOCATED(Surf) ) ALLOCATE(Surf(4*nActive))
     ALLOCATE(Coord(3*mActive))
-    
+
     IF ( PRESENT(data) .AND. cnt>0 ) THEN
       ! if planar circles found ....
       ALLOCATE(data(8*cnt), Perm(n))
@@ -1406,7 +1951,7 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
       j = 0
       DO i=1,n
         IF ( Type(i)==101 ) THEN
-          j = j+1 
+          j = j+1
           Perm(i) = j
         END IF
       END DO
@@ -1414,7 +1959,7 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
 
     j = 0
     DO i=1,m
-      IF ( Ref(i)>0 ) THEN        
+      IF ( Ref(i)>0 ) THEN
         j = j + 1
         Ref(i) = j
         Coord(3*(j-1)+1) = Mesh % Nodes % x(i)
@@ -1427,16 +1972,20 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
       END IF
     END DO
 
-    j = 0
+    l = 0
     DO i=1,n
       Element => Mesh % Elements(i)
       IF(SkipBBox .AND. Element % TYPE % ElementCode > 200) THEN
-        IF(ALL(NodeAtBBox(Element % NodeIndexes))) CYCLE
+        k = 0
+        DO j=1,6
+          IF(ALL(NodeAtBBox(Element % NodeIndexes,j))) k=k+1
+        END DO
+        IF(k>0) CYCLE
       END IF
-      j = j+1
+      l = l+1
       Element % NodeIndexes = Ref(Element % NodeIndexes)
 
-      SELECT CASE(TYPE(j)/100)
+      SELECT CASE(TYPE(l)/100)
       CASE(1)
         ! Circle code
         IF ( PRESENT(Data) ) THEN
@@ -1452,16 +2001,22 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
           END IF
         END IF
       CASE(2)
-        Surf(2*(j-1)+1:2*(j-1)+2) = Element % NodeIndexes-1
+        Surf(2*(l-1)+1:2*(l-1)+2) = Element % NodeIndexes-1
       CASE(3)
-        Surf(4*(j-1)+1:4*(j-1)+3) = Element % NodeIndexes-1
+        Surf(4*(l-1)+1:4*(l-1)+3) = Element % NodeIndexes-1
       CASE(4)
-        Surf(4*(j-1)+1:4*(j-1)+4) = Element % NodeIndexes-1
+        Surf(4*(l-1)+1:4*(l-1)+4) = Element % NodeIndexes-1
       CASE DEFAULT
         CALL Fatal(Caller,'Uknown Element!')
       END SELECT
+
+      ! This messes with the mesh but I don't think we need it after.
+      Mesh % Elements(l) = Mesh % Elements(i)
+
     END DO
-    
+
+    Mesh % NumberOfBulkElements = nActive
+
 !------------------------------------------------------------------------------
    END SUBROUTINE ExtractMeshInfo
 !------------------------------------------------------------------------------
@@ -1471,7 +2026,8 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
 !------------------------------------------------------------------------------
      INTEGER :: body, node
      LOGICAL :: rad
-     TYPE(Element_t), POINTER :: Parent, Element
+     TYPE(Element_t), POINTER :: Parent
+     TYPE(Element_t) :: Element
 !------------------------------------------------------------------------------
      LOGICAL :: gotIt
      INTEGER i,j,k, matid
@@ -1501,19 +2057,19 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
 
      IF(k /= Element % Type % NumberOfNodes ) THEN
        CALL Fatal(Caller,'Boundary element '//I2S(Element % ElementIndex - Mesh % NumberOfBulkElements)//&
-             ' not included in parent '//I2S(parent % ElementIndex)//'!')               
+             ' not included in parent '//I2S(parent % ElementIndex)//'!')
      END IF
 
-     IF( body > 0 ) THEN 
+     IF( body > 0 ) THEN
        rad  = ListGetLogical(Model % Bodies(body) % Values,'Radiative Body', GotIt )
        IF ( .NOT. GotIt ) THEN
          MatId = GetInteger( Model % Bodies(body) % Values,'Material', GotIt)
          IF( MatId == 0 ) THEN
             CALL Fatal(Caller,'Invalid material index in body, perhaps none')
-         END IF 
-         rad = ListGetLogical(Model % Materials(MatId) % Values,'Radiative Body', GotIt) 
+         END IF
+         rad = ListGetLogical(Model % Materials(MatId) % Values,'Radiative Body', GotIt)
          IF ( .NOT. GotIt ) THEN
-           rad = ListCheckPresent(Model % Materials(MatId) % Values,'Emissivity') 
+           rad = ListCheckPresent(Model % Materials(MatId) % Values,'Emissivity')
          END IF
        END IF
      ELSE
@@ -1525,14 +2081,15 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
 
 !------------------------------------------------------------------------------
    SUBROUTINE GetCartParameters( AreaEPS, FactEPS, RayEPS, Nray, LineInteg, QuadInteg, &
-!------------------------------------------------------------------------------
-               TriInteg, Combine3d )
+       TriInteg, UseSymmetry, ClosedForm, ShaftStat, Clip, RayCull )
 !------------------------------------------------------------------------------
      REAL(KIND=dp) :: AreaEPS, FactEPS, RayEPS
-     LOGICAL :: Combine3d
-     INTEGER :: Nray, LineInteg, QuadInteg, TriInteg
+     LOGICAL :: UseSymmetry
+     INTEGER :: Nray, LineInteg, QuadInteg, TriInteg, ClosedForm, ShaftStat, Clip, RayCull
+     LOGICAL :: ClosedFormGiven
 !------------------------------------------------------------------------------
      LOGICAL :: GotIt
+     CHARACTER(LEN=MAX_NAME_LEN) :: Str
 !------------------------------------------------------------------------------
      AreaEPS = GetConstReal( Params, 'Viewfactor Area Tolerance',  GotIt )
      IF ( .NOT. GotIt ) AreaEPS = 1.0d-1
@@ -1540,7 +2097,7 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
      FactEPS = GetConstReal( Params, 'Viewfactor Factor Tolerance ', GotIt )
      IF ( .NOT. GotIt ) FactEPS = 1.0d-2
 
-     RayEPS = GetConstReal( Params, 'Viewfactor Raytrace Tolerace',  GotIt )
+     RayEPS = GetConstReal( Params, 'Viewfactor Raytrace Tolerance',  GotIt )
      IF ( .NOT. GotIt ) RayEPS = 1.0d-5
 
      Nrays = GetInteger( Params, 'Viewfactor Number of Rays ',  GotIt )
@@ -1555,8 +2112,80 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
      TriInteg = GetInteger( Params, 'Viewfactor Triangle Integration Points ',  GotIt )
      IF ( .NOT. GotIt ) TriInteg = 3;  ! ---> 1,3,6
 
-     Combine3d = GetLogical( Params, 'Viewfactor combine3d elements',GotIt)
-     IF ( .NOT. GotIt ) Combine3d = .FALSE.
+     ! Evaluate the inner ("to area") integral in closed form rather than by
+     ! quadrature.  Exact for planar patches, and much more accurate than the
+     ! Gauss rule when the two patches are close together.  Warped quads and
+     ! non-geometric normals fall back to quadrature automatically.
+     ClosedForm = 0
+     IF ( GetLogical( Params, 'Viewfactor Closed Form Integration', GotIt ) ) ClosedForm = 1
+     ClosedFormGiven = GotIt
+     IF ( GotIt .AND. ClosedForm == 1 ) &
+       CALL Info(Caller,'Using closed form evaluation of the inner view factor integral')
+
+     ! Report how many patch pairs have no possible blocker between them, i.e.
+     ! how much visibility work a clipping based scheme would actually face.
+     ! Diagnostic only: it costs a shaft cull per pair on top of the ray casting.
+     ShaftStat = 0
+     IF ( GetLogical( Params, 'Viewfactor Shaft Cull Statistics', GotIt ) ) ShaftStat = 1
+
+     ! How the blocking of the view between two patches is resolved.  Ray
+     ! casting samples it; clipping removes the shadows of the blockers from
+     ! the target and integrates what is left, which is exact for the pair
+     ! and gets the penumbra right instead of scaling by a hit fraction.
+     ! Needs the closed form integration, and turns it on when asked for.
+     ! Cull the rays of a patch pair to that pair's shaft candidates instead
+     ! of walking the whole element tree once per ray.  The answer is bit for
+     ! bit the same; it just replaces one tree traversal per ray by one per
+     ! pair.  Whether that pays depends on the size of the shadow mesh as
+     ! much as on the ray count, and the shadow mesh is only known once the
+     ! element combining has run, so -1 asks InitStuff to decide.
+     RayCull = -1
+     IF ( ListCheckPresent( Params, 'Viewfactor Shaft Cull' ) ) THEN
+       RayCull = 0
+       IF ( GetLogical( Params, 'Viewfactor Shaft Cull', GotIt ) ) RayCull = 1
+     END IF
+
+     ClipInt = 0
+     Str = ListGetString( Params, 'Viewfactor Shadowing', GotIt )
+     IF ( GotIt ) THEN
+       SELECT CASE( Str )
+       CASE('ray casting')
+         ClipInt = 0
+       CASE('clipping')
+         ClipInt = 1
+         ! Clipping defaults to the closed form, which integrates a fragment
+         ! natively.  It does not force it: asking for quadrature explicitly
+         ! selects the fourth corner of the 2x2, where the same clipped
+         ! fragments are fan triangulated and integrated by the triangle rule.
+         ! That corner is a cross check -- it is slower and less accurate --
+         ! but it is the only configuration that tells an error in the inner
+         ! integral apart from an error in the shadowing.
+         IF ( .NOT. ClosedFormGiven ) THEN
+           ClosedForm = 1
+         ELSE IF ( ClosedForm == 0 ) THEN
+           CALL Info(Caller,'Clipping with numerical integration of the fragments')
+         END IF
+         CALL Info(Caller,'Resolving shadowing by clipping')
+       CASE DEFAULT
+         CALL Fatal(Caller,'Unknown "Viewfactor Shadowing": '//TRIM(Str))
+       END SELECT
+     END IF
+
+     ! We may cheat with the symmetry by only counting the first half of the symmetric elements.
+     UseSymmetry = .FALSE.
+     IF(.NOT. DoRadiators) THEN
+       UseSymmetry = GetLogical( Params, 'Viewfactor use symmetry',GotIt)
+       IF(UseSymmetry) THEN
+         IF(NSymmetry == 0) THEN
+           UseSymmetry = .FALSE.
+         ELSE IF(NSymmetry == 1 ) THEN
+           CALL Info(Caller,'"Viewfactor use symmetry" activated!')
+         ELSE IF(NSymmetry > 1 ) THEN
+           CALL Fatal(Caller,'"Viewfactor use symmetry" only applicable for one symmetry plane!')
+         END IF
+       END IF
+     END IF
+
 !------------------------------------------------------------------------------
    END SUBROUTINE GetCartParameters
 !------------------------------------------------------------------------------
@@ -1582,88 +2211,91 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
        ViewFactorsFile = GetString( GetSimulation(),'View Factors',GotIt)
        IF ( .NOT.GotIt ) ViewFactorsFile = 'ViewFactors.dat'
      END IF
-     
+
+     IF( LEN(FactorsSuffix) > 0 ) THEN
+       i = INDEX(ViewFactorsFile,'.',BACK=.TRUE.)
+       IF( i > 0 ) THEN
+         ViewFactorsFile = ViewFactorsFile(1:i-1)//FactorsSuffix//ViewFactorsFile(i:)
+       ELSE
+         ViewFactorsFile = ViewFactorsFile//FactorsSuffix
+       END IF
+     END IF
+
      IF(RadiationBody > 1) THEN
        TempString = ViewFactorsFile
        ViewFactorsFile = TRIM(TempString)//I2S(RadiationBody)
      END IF
-       
-     IF (LEN_TRIM(Model % Mesh % Name) > 0) THEN
-       OutputName = TRIM(OutputPath)//'/'//TRIM(Model % Mesh % Name)//'/'//TRIM(ViewFactorsFile)
+
+     IF (LEN_TRIM(MeshDirName) > 0) THEN
+       OutputName = TRIM(OutputPath)//'/'//TRIM(MeshDirName)//'/'//TRIM(ViewFactorsFile)
      ELSE
        OutputName = TRIM(ViewFactorsFile)
      END IF
-       
-     ALLOCATE( SaveMask(SIZE(Factors)), STAT=istat)
-     IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error for SaveMask.')
-         
-     ! Use loser constraint for MinFactor as the errors can't be renormalized any more 
-     MinFactor = MinFactor / 10.0
-         
-     BinaryMode = ListGetLogical( Params,'Viewfactor Binary Output',Found ) 
 
-     IF( BinaryMode ) THEN
-       SinglePrec = getLogical( Params,'Viewfactor single precision',GotIt)
-     ELSE
-       SinglePrec = .FALSE.
-     END IF
-     
-     SaveMask = ( Factors > MinFactor )
-     
+     ! Only the first Ni rows of length n are saved; Factors may still have its
+     ! pre-symmetry-reduction size.
+     ALLOCATE( SaveMask(Ni*n), STAT=istat)
+     IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error for SaveMask.')
+
+     ! Use loser constraint for MinFactor as the errors can't be renormalized any more
+     MinFactor = MinFactor / 10.0_dp
+
+     BinaryMode = ListGetLogical( Params,'Viewfactor Binary Output',Found )
+     SinglePrec = getLogical( Params,'Viewfactor single precision',GotIt)
+
+     SaveMask = ( Factors(1:Ni*n) > MinFactor )
+
      IF( BinaryMode ) THEN
        CALL Info(Caller,'Saving view factors in binary mode',Level=5)
 
        OPEN( UNIT=VFUnit, FILE=TRIM(OutputName), FORM = 'unformatted', &
            ACCESS = 'stream', STATUS='replace', ACTION='write' )
-       
+
        WRITE( VFUnit ) n
 
-       IF(SinglePrec) THEN
-         DO i=1,Ni
-           k = COUNT( SaveMask((i-1)*n+1:i*n) )
-           WRITE( VFUnit ) k 
-           DO j=1,n
-             IF( SaveMask((i-1)*N+j ) ) THEN
+       DO i=1,Ni
+         k = COUNT( SaveMask((i-1)*n+1:i*n) )
+         WRITE( VFUnit ) k
+         DO j=1,n
+           IF( SaveMask((i-1)*N+j ) ) THEN
+             IF(SinglePrec) THEN
                sval = Factors((i-1)*N+j)
                WRITE( VFUnit ) j,sval
-             END IF
-           END DO
-         END DO
-       ELSE
-         DO i=1,Ni
-           k = COUNT( SaveMask((i-1)*n+1:i*n) )
-           WRITE( VFUnit ) k 
-           DO j=1,n
-             IF( SaveMask((i-1)*N+j ) ) THEN
+             ELSE
                WRITE( VFUnit ) j,Factors((i-1)*N+j)
              END IF
-           END DO
+           END IF
          END DO
-       END IF
+       END DO
      ELSE
        CALL Info(Caller,'Saving view factors in ascii mode',Level=5)
 
-       OPEN( UNIT=VFUnit, FILE=TRIM(OutputName), STATUS='unknown' )
+       OPEN( UNIT=VFUnit, FILE=TRIM(OutputName), STATUS='unknown', ACTION='write' )
        DO i=1,Ni
          k = COUNT( SaveMask((i-1)*n+1:i*n) )
          WRITE( VFUnit,* ) k
          DO j=1,n
            IF ( SaveMask((i-1)*N+j) ) THEN
-             WRITE( VFUnit,* ) i,j,Factors((i-1)*n+j)
+             IF(SinglePrec) THEN
+               sval = Factors((i-1)*N+j)
+               WRITE( VFUnit,* ) i,j,sval
+             ELSE
+               WRITE( VFUnit,* ) i,j,Factors((i-1)*n+j)
+             END IF
            END IF
          END DO
        END DO
      END IF
-       
+
      CLOSE(VFUnit)
-     DEALLOCATE( SaveMask ) 
+     DEALLOCATE( SaveMask )
 !------------------------------------------------------------------------------
    END SUBROUTINE WriteOutputFile
 !------------------------------------------------------------------------------
 
 #include "huti_fdefs.h"
 
-!> Local handle to the iterative methods for linear systems. 
+!> Local handle to the iterative methods for linear systems.
 !------------------------------------------------------------------------------
     SUBROUTINE IterSolv( N,x,b )
       IMPLICIT NONE
@@ -1680,27 +2312,27 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
 !------------------------------------------------------------------------------
       HUTI_NDIM = N
       dProc = 0
-    
+
       ipar = 0
       dpar = 0.0_dp
 
       HUTI_WRKDIM = HUTI_CG_WORKSIZE
       wsize = HUTI_WRKDIM
-          
+
       HUTI_NDIM     = N
       HUTI_DBUGLVL  = 10
       HUTI_MAXIT    = 100
- 
+
       ALLOCATE( work(N, wsize), STAT=istat )
       IF ( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error for IterSolv work.')
 
-      
+
       work = 0.0_dp
       HUTI_TOLERANCE = 1.0d-6
       HUTI_MAXTOLERANCE = 1.0d20
       HUTI_INITIALX = HUTI_USERSUPPLIEDX
       HUTI_STOPC = HUTI_TRESID_SCALED_BYB
-      
+
       iterProc  = AddrFunc(HUTI_D_CG)
 
       fm_G => Jacobian
@@ -1710,14 +2342,14 @@ FUNCTION ExtractSurfaces(Mesh,DoRadiators,RadElements,RadiationBC, &
 
       CALL IterCall( iterProc,x,b,ipar,dpar,work,mvProc,pcondProc, &
                 dProc, dProc, dProc, dProc )
-          
+
       DEALLOCATE( work )
-    END SUBROUTINE IterSolv 
+    END SUBROUTINE IterSolv
 
 
   END PROGRAM ViewFactors
 
 !> \}
-!> \}  
+!> \}
 
 

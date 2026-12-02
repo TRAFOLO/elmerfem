@@ -3,7 +3,7 @@
 ! *  Elmer, A Finite Element Software for Multiphysical Problems
 ! *
 ! *  Copyright 1st April 1995 - , CSC - IT Center for Science Ltd., Finland
-! * 
+! *
 ! * This library is free software; you can redistribute it and/or
 ! * modify it under the terms of the GNU Lesser General Public
 ! * License as published by the Free Software Foundation; either
@@ -13,10 +13,10 @@
 ! * but WITHOUT ANY WARRANTY; without even the implied warranty of
 ! * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
 ! * Lesser General Public License for more details.
-! * 
+! *
 ! * You should have received a copy of the GNU Lesser General Public
-! * License along with this library (in file ../LGPL-2.1); if not, write 
-! * to the Free Software Foundation, Inc., 51 Franklin Street, 
+! * License along with this library (in file ../LGPL-2.1); if not, write
+! * to the Free Software Foundation, Inc., 51 Franklin Street,
 ! * Fifth Floor, Boston, MA  02110-1301  USA
 ! *
 ! *****************************************************************************/
@@ -45,7 +45,7 @@
 ! *  Web:     http://www.csc.fi/elmer
 ! *  Address: CSC - IT Center for Science Ltd.
 ! *           Keilaranta 14
-! *           02101 Espoo, Finland 
+! *           02101 Espoo, Finland
 ! *
 ! *  Original Date: 08 Jun 1997
 ! *
@@ -61,10 +61,18 @@
 
 MODULE ParallelEigenSolve
 
-   USE CRSMatrix
-   USE IterSolve
-   USE Multigrid
-   USE ParallelUtils
+   USE Messages
+   USE Lists, ONLY : ListAddLogical, ListGetConstReal, ListGetInteger, &
+                     ListGetLogical, ListGetString, ListRemove
+   USE GeneralUtils, ONLY : seql, sortc, I2S
+   USE SParIterGlobals
+   USE CRSMatrix, ONLY : CRS_ComplexILUT, CRS_ComplexIncompleteLU, CRS_ILUT, &
+                         CRS_IncompleteLU, CRS_LUSolve
+   USE DirectSolve, ONLY : DirectSolver
+   USE Multigrid, ONLY : MultiGridSolve
+   USE ParallelUtils, ONLY : ParallelVector, ParallelInitSolve, ParallelIter, &
+                             ParallelReduction, ParallelMatrixVector, ParallelNorm, &
+                             ParallelDot, ParallelMatrix, PartitionVector, ParallelUpdateResult
 
    IMPLICIT NONE
 
@@ -74,9 +82,9 @@ CONTAINS
      SUBROUTINE ParallelArpackEigenSolve( Solver,A,N,NEIG,EigValues,EigVectors )
 !------------------------------------------------------------------------------
 
-! the suit the needs of ELMER.
+! to suit the needs of ELMER.
 !
-!  Oct 21 2000, Juha Ruokolainen 
+!  Oct 21 2000, Juha Ruokolainen
 !
 !\Original Authors
 !     Richard Lehoucq
@@ -142,8 +150,14 @@ CONTAINS
       REAL(KIND=dp), POINTER :: SaveValues(:)
       CHARACTER(:), ALLOCATABLE :: str, Method
 
-      INTEGER :: me
-      TYPE(NeighbourList_t), POINTER :: OwnerList(:)
+      INTERFACE
+        SUBROUTINE BlockSolveExt(A,x,b,Solver)
+          USE Types
+          TYPE(Matrix_t), POINTER :: A
+          TYPE(Solver_t) :: Solver
+          REAL(KIND=dp) :: x(:), b(:)
+        END SUBROUTINE BlockSolveExt
+      END INTERFACE
 
 !     %-----------------------%
 !     | Executable Statements |
@@ -158,8 +172,8 @@ CONTAINS
       DOFs = Solver % Variable % DOFs
       CALL ParallelInitSolve( A, Solution, ForceVector, Residual )
 
-      PMatrix => ParallelMatrix(A) 
-      PN = PMatrix % NumberOFRows
+      PMatrix => ParallelMatrix(A)
+      PN = PMatrix % NumberOfRows
 
 !     %----------------------------------------------------%
 !     | The number N is the dimension of the matrix. A     |
@@ -169,16 +183,16 @@ CONTAINS
 !     | to solve problems of different sizes, and to get   |
 !     | different parts of the spectrum.  However, The     |
 !     | following conditions must be satisfied:            |
-!     |                     N <= MAXN,                     | 
+!     |                     N <= MAXN,                     |
 !     |                   NEV <= MAXNEV,                   |
-!     |               NEV + 1 <= NCV <= MAXNCV             | 
+!     |               NEV + 1 <= NCV <= MAXNCV             |
 !     %----------------------------------------------------%
 !
       NCV = ListGetInteger( Solver % Values, 'Eigen System Lanczos Vectors', stat )
       IF ( .NOT. stat ) NCV = 3*NEIG + 1
 
       IF ( NCV <=  NEIG ) THEN
-         CALL Fatal( 'ParallelEigenSolve', & 
+         CALL Fatal( 'ParallelEigenSolve', &
                'Number of Lanczos vectors must exceed the number of eigenvalues.' )
       END IF
 
@@ -207,7 +221,7 @@ CONTAINS
       END IF
       IDO   = 0
       kinfo = 0
-      lWORKL = 3*NCV**2 + 6*NCV 
+      lWORKL = 3*NCV**2 + 6*NCV
 !
 !     %---------------------------------------------------%
 !     | This program uses exact shifts with respect to    |
@@ -221,50 +235,14 @@ CONTAINS
 !
       ishfts = 1
       BMAT  = 'G'
-      IF ( A % Lumped ) THEN
-         Mode  =  2
-         SELECT CASE( ListGetString(Solver % Values,'Eigen System Select',stat) )
-         CASE( 'smallest magnitude' )
-              Which = 'SM'
-         CASE( 'largest magnitude')
-              Which = 'LM'
-         CASE( 'smallest real part')
-              Which = 'SR'
-         CASE( 'largest real part')
-              Which = 'LR'
-         CASE( 'smallest imag part' )
-              Which = 'SI'
-         CASE( 'largest imag part' )
-              Which = 'LI'
-         CASE DEFAULT
-              Which = 'SM'
-         END SELECT
-      ELSE
-         Mode  = 3
-         SELECT CASE( ListGetString(Solver % Values,'Eigen System Select',stat) )
-         CASE( 'smallest magnitude' )
-              Which = 'LM'
-         CASE( 'largest magnitude')
-              Which = 'SM'
-         CASE( 'smallest real part')
-              Which = 'LR'
-         CASE( 'largest real part')
-              Which = 'SR'
-         CASE( 'smallest imag part' )
-              Which = 'LI'
-         CASE( 'largest imag part' )
-              Which = 'SI'
-         CASE DEFAULT
-              Which = 'LM'
-         END SELECT
-      END IF
+      CALL ArpackSetWhich( Solver % Values, A % Lumped, Mode, Which )
 
       Maxitr = ListGetInteger( Solver % Values, 'Eigen System Max Iterations', stat )
       IF ( .NOT. stat ) Maxitr = 300
 !
       IPARAM = 0
       IPARAM(1) = ishfts
-      IPARAM(3) = maxitr 
+      IPARAM(3) = maxitr
       IPARAM(7) = mode
 
       SigmaR = 0.0d0
@@ -309,8 +287,8 @@ CONTAINS
         IF ( .NOT. Stat ) LinIter = 1000
         LinConv = ListGetConstReal( Solver % Values, 'Linear System Convergence Tolerance', stat )
         IF ( .NOT. Stat ) LinConv = 1.0D-9
-!        Preconditiong:
-!        --------------
+!        Preconditioning:
+!        ----------------
         str = ListGetString( Solver % Values, 'Linear System Preconditioning', stat )
 
         k = 0
@@ -347,13 +325,10 @@ CONTAINS
       IF ( Iterative .AND. Stat ) &
         CALL ListAddLogical(Solver % Values, 'No Precondition Recompute', .FALSE.)
 
-      me = ParEnv % MyPe
-      OwnerList =>  A % ParallelInfo % NeighbourList
-
       DO WHILE( ido /= 99 )
 !
 !        %---------------------------------------------%
-!        | Repeatedly call the routine DSAUPD and take | 
+!        | Repeatedly call the routine DSAUPD and take |
 !        | actions indicated by parameter IDO until    |
 !        | either convergence is indicated or maxitr   |
 !        | has been exceeded.                          |
@@ -368,85 +343,57 @@ CONTAINS
          END IF
 !
          IF (ido == -1 .OR. ido == 1) THEN
-!           WRITE( Message, * ) ' Arnoldi iteration: ', Iter
-!           CALL Info( 'ParallelEigenSolve', Message, Level=5 )
             CALL Info( 'ParallelEigenSolve', '.', .TRUE., Level=5 )
             iter = iter + 1
 !---------------------------------------------------------------------
 !             Perform  y <--- OP*x = inv[M]*A*x   (lumped mass)
-!                      ido =-1 inv(A-sigmaR*M)*M*x 
+!                      ido =-1 inv(A-sigmaR*M)*M*x
 !                      ido = 1 inv(A-sigmaR*M)*z
 !---------------------------------------------------------------------
-            IF ( .NOT. A % Lumped .AND. ido == 1 ) THEN
-               x => Solution
-               b => ForceVector
-
-               CALL PartitionVector(A, x, WORKD(IPNTR(2):IPNTR(2)+PN-1))
-               CALL PartitionVector(A, b, WORKD(IPNTR(3):IPNTR(3)+PN-1))
-
-               ! Some strategies (such as 'block') may depend on that these are set properly
-               ! to reflect the linear problem under study.
-               SaveRhs => A % rhs
-               A % rhs => ForceVector
-
-               SELECT CASE( Method )
-               CASE('multigrid')
-                 CALL MultiGridSolve( A, x, b, &
-                     DOFs, Solver, Solver % MultiGridLevel, NewSystem )
-               CASE('iterative')
-                 CALL ParallelIter( A, A % ParallelInfo, DOFs, &
-                        x,b, Solver, A % ParMatrix )
-               CASE('block')
-                 CALL BlockSolveExt( A, x,b, Solver )
-               CASE ('direct')
-                 CALL DirectSolver( A, x,b, Solver )
-               CASE DEFAULT
-                 CALL Fatal('ParallelEigenSolve','Unknown linear system method: '//TRIM(Method))
-               END SELECT
-               CALL ParallelInitSolve( A, x, b, Residual )
-
-               A % rhs => SaveRhs
-
-               CALL ParallelVector(A, WORKD(IPNTR(2):IPNTR(2)+PN-1), x)
-            ELSE
+            IF ( ido == -1 .OR. A % Lumped ) THEN
+               ! ido==-1: need M*x first; lumped always needs M*x regardless of ido
                x => WORKD(IPNTR(1):IPNTR(1)+PN-1)
                b => WORKD(IPNTR(2):IPNTR(2)+PN-1)
                CALL MGmv( A, x, b, .FALSE., .TRUE. )
                DO i=1,PN
                  x(i) = b(i)
                END DO
-
-               x => Solution
-               b => ForceVector
-
-               CALL PartitionVector(A, x, WORKD(IPNTR(2):IPNTR(2)+PN-1))
-               CALL PartitionVector(A, b, WORKD(IPNTR(1):IPNTR(1)+PN-1))
-
-               ! Some strategies (such as 'block') may depend on that these are set properly
-               ! to reflect the linear problem under study.
-               SaveRhs => A % rhs
-               A % rhs => ForceVector
-
-               SELECT CASE( Method )
-               CASE('multigrid')
-                 CALL MultiGridSolve( A, x, b, &
-                     DOFs, Solver, Solver % MultiGridLevel, NewSystem )
-               CASE('iterative')
-                 CALL ParallelIter( A, A % ParallelInfo, DOFs, &
-                        x, b, Solver, A % ParMatrix )
-               CASE('block')
-                 CALL BlockSolveExt( A, x, b, Solver )
-               CASE ('direct')
-                 CALL DirectSolver( A, x, b, Solver )
-               CASE DEFAULT
-                 CALL Fatal('ParallelEigenSolve','Unknown linear system method: '//TRIM(Method))
-               END SELECT
-               CALL ParallelInitSolve( A, x, b, Residual )
-
-               A % rhs => SaveRhs
-
-               CALL ParallelVector(A, WORKD(IPNTR(2):IPNTR(2)+PN-1), x)
             END IF
+
+            x => Solution
+            b => ForceVector
+
+            CALL PartitionVector(A, x, WORKD(IPNTR(2):IPNTR(2)+PN-1))
+            IF ( ido == 1 .AND. .NOT. A % Lumped ) THEN
+               CALL PartitionVector(A, b, WORKD(IPNTR(3):IPNTR(3)+PN-1))
+            ELSE
+               CALL PartitionVector(A, b, WORKD(IPNTR(1):IPNTR(1)+PN-1))
+            END IF
+
+            ! Some strategies (such as 'block') may depend on that these are set properly
+            ! to reflect the linear problem under study.
+            SaveRhs => A % rhs
+            A % rhs => ForceVector
+
+            SELECT CASE( Method )
+            CASE('multigrid')
+              CALL MultiGridSolve( A, x, b, &
+                  DOFs, Solver, Solver % MultiGridLevel, NewSystem )
+            CASE('iterative')
+              CALL ParallelIter( A, A % ParallelInfo, DOFs, &
+                     x, b, Solver, A % ParMatrix )
+            CASE('block')
+              CALL BlockSolveExt( A, x, b, Solver )
+            CASE ('direct')
+              CALL DirectSolver( A, x, b, Solver )
+            CASE DEFAULT
+              CALL Fatal('ParallelEigenSolve','Unknown linear system method: '//TRIM(Method))
+            END SELECT
+            CALL ParallelInitSolve( A, x, b, Residual )
+
+            A % rhs => SaveRhs
+
+            CALL ParallelVector(A, WORKD(IPNTR(2):IPNTR(2)+PN-1), x)
          ELSE IF (ido == 2) THEN
 !
 !           %-----------------------------------------%
@@ -467,7 +414,7 @@ CONTAINS
                b => WORKD(IPNTR(2):IPNTR(2)+PN-1)
                CALL MGmv( A, x, b, .FALSE., .TRUE. )
             END IF
-         END IF 
+         END IF
 
          IF ( NewSystem .AND. ido /= 2 ) THEN
             IF ( Iterative ) THEN
@@ -512,19 +459,19 @@ CONTAINS
 !     | No fatal errors occurred.                 |
 !     | Post-Process using DSEUPD.                |
 !     |                                           |
-!     | Computed eigenvalues may be extracted.    |  
+!     | Computed eigenvalues may be extracted.    |
 !     |                                           |
 !     | Eigenvectors may also be computed now if  |
-!     | desired.  (indicated by rvec = .true.)    | 
+!     | desired.  (indicated by rvec = .true.)    |
 !     %-------------------------------------------%
-!        
+!
       D = 0.0d0
       IF ( A % Symmetric ) THEN
-         CALL pDSEUPD ( ELMER_COMM_WORLD, .TRUE., 'A', Choose, D, V, PN, SigmaR,  &
+         CALL pDSEUPD ( A % Comm, .TRUE., 'A', Choose, D, V, PN, SigmaR,  &
             BMAT, PN, Which, NEIG, TOL, RESID, NCV, V, PN, &
             IPARAM, IPNTR, WORKD, WORKL, lWORKL, IERR )
       ELSE
-         CALL pDNEUPD ( ELMER_COMM_WORLD, .TRUE., 'A', Choose, D, D(1,2), &
+         CALL pDNEUPD ( A % Comm, .TRUE., 'A', Choose, D, D(1,2), &
             V, PN, SigmaR, SigmaI, WORKEV, BMAT, PN, &
             Which, NEIG, TOL, RESID, NCV, V, PN, &
             IPARAM, IPNTR, WORKD, WORKL, lWORKL, IERR )
@@ -541,7 +488,7 @@ CONTAINS
 !     | returned in V.                               |
 !     %----------------------------------------------%
 
-      IF (IERR /= 0) THEN 
+      IF (IERR /= 0) THEN
 !
 !        %------------------------------------%
 !        | Error condition:                   |
@@ -561,7 +508,7 @@ CONTAINS
       ELSE IF ( kinfo == 3 ) THEN
          CALL Fatal( 'ParallelEigenSolve', &
             'No shifts could be applied during implicit Arnoldi update, try increasing NCV.' )
-      END IF      
+      END IF
 !
 !     Sort the eigenvalues to ascending order:
 !        ----------------------------------------
@@ -651,9 +598,9 @@ CONTAINS
      SUBROUTINE ParallelArpackEigenSolveComplex( Solver,Matrix,N,NEIG,EigValues,EigVectors )
 !------------------------------------------------------------------------------
 
-! the suit the needs of ELMER.
+! to suit the needs of ELMER.
 !
-!  Oct 21 2000, Juha Ruokolainen 
+!  Oct 21 2000, Juha Ruokolainen
 !
 !\Original Authors
 !     Richard Lehoucq
@@ -708,13 +655,13 @@ CONTAINS
 !
       CHARACTER ::     BMAT*1, Which*2, DirectMethod*32
       INTEGER   ::     IDO, NCV, lWORKL, kinfo, i, j, k, l, p, pn, IERR, iter, &
-                       NCONV, maxitr, ishfts, mode, istat, DOFs, LinIter
+                       NCONV, maxitr, ishfts, mode, istat, DOFs, LinIter, MinPn
       LOGICAL   ::     First, Stat, Direct = .FALSE., &
                        Iterative = .FALSE., NewSystem
 
       COMPLEX(KIND=dp) :: Sigma, c, m
 
-      LOGICAL :: Factorize, FreeFactorize,FoundFactorize,FoundFreeFactorize
+      LOGICAL :: Factorize, FreeFactorize,FoundFactorize,FoundFreeFactorize, StandardForm
       REAL(KIND=dp), TARGET :: SigmaR, SigmaI, TOL, s, Residual(2*n), Solution(2*n), &
               ForceVector(2*n), LinConv, ILUTOL
 !
@@ -724,6 +671,8 @@ CONTAINS
       INTEGER :: me
       TYPE(NeighbourList_t), POINTER :: OwnerList(:)
 
+      CHARACTER(*), PARAMETER :: Caller = 'ParallelArpackEigenSolveComplex'
+      
 !     %-----------------------%
 !     | Executable Statements |
 !     %-----------------------%
@@ -747,18 +696,41 @@ CONTAINS
 !     | to solve problems of different sizes, and to get   |
 !     | different parts of the spectrum.  However, The     |
 !     | following conditions must be satisfied:            |
-!     |                     N <= MAXN,                     | 
+!     |                     N <= MAXN,                     |
 !     |                   NEV <= MAXNEV,                   |
-!     |               NEV + 1 <= NCV <= MAXNCV             | 
+!     |               NEV + 1 <= NCV <= MAXNCV             |
 !     %----------------------------------------------------%
 !
+      ! pzneupd checks NCV against the local size pn (ncv > n gives ierr = -3),
+      ! so NCV is limited by the smallest partition. It seems that this check
+      ! should be corrected on PARPACK side, but now we just inform what can
+      ! go wrong:
+      MinPn = ParallelReduction(pn,1)
       NCV = ListGetInteger( Solver % Values, 'Eigen System Lanczos Vectors', stat )
-      IF ( .NOT. stat ) NCV = MIN( 3*NEIG + 1, pn )
-      NCV = ParallelReduction(NCV,1)
+      IF ( stat ) THEN
+        IF ( NCV > MinPn ) THEN
+          CALL Fatal( Caller, 'Eigen System Lanczos Vectors ('//I2S(NCV)// &
+              ') exceeds the size of the smallest partition ('//I2S(MinPn)// &
+              '), which PARPACK (pzneupd) does not allow' )
+        END IF
+      ELSE
+        NCV = MIN( 3*NEIG + 1, MinPn )
+        IF ( NCV < 3*NEIG + 1 ) THEN
+          CALL Warn( Caller, 'Default number of Lanczos vectors reduced from '// &
+              I2S(3*NEIG+1)//' to '//I2S(NCV)//' by the size of the smallest partition' )
+          CALL Warn( Caller, 'Convergence may suffer, consider fewer or better balanced partitions' )
+        END IF
+      END IF
 
-      IF ( NCV <=  NEIG ) THEN
-         CALL Fatal( 'ParallelEigenSolve', & 
-               'Number of Lanczos vectors must exceed the number of eigenvalues.' )
+      ! pzneupd also requires NCV >= NEIG+2
+      IF ( NCV <= NEIG + 1 ) THEN
+        IF ( .NOT. stat .AND. NCV == MinPn ) THEN
+          CALL Fatal( Caller, 'Smallest partition ('//I2S(MinPn)// &
+              ' rows) is too small for '//I2S(NEIG)//' eigenvalues, NCV >= NEIG+2 is needed' )
+        ELSE
+          CALL Fatal( Caller, 'Number of Lanczos vectors must be at least '// &
+              'the number of eigenvalues plus two.' )
+        END IF
       END IF
 
       ALLOCATE( WORKL(3*NCV**2 + 6*NCV), D(NCV), &
@@ -795,64 +767,44 @@ CONTAINS
       END IF
       IDO   = 0
       kinfo = 0
-      lWORKL = 3*NCV**2 + 6*NCV 
+      lWORKL = 3*NCV**2 + 6*NCV
 !
 !     %---------------------------------------------------%
 !     | This program uses exact shifts with respect to    |
 !     | the current Hessenberg matrix (IPARAM(1) = 1).    |
 !     | IPARAM(3) specifies the maximum number of Arnoldi |
-!     | iterations allowed.  Mode 2 of DSAUPD is used     |
-!     | (IPARAM(7) = 2).  All these options may be        |
+!     | iterations allowed.  Mode 3 of PDSAUPD is used    |
+!     | by default. All these options may be              |
 !     | changed by the user. For details, see the         |
-!     | documentation in DSAUPD.                          |
+!     | documentation in PZNAUPD.                         |
 !     %---------------------------------------------------%
 !
       ishfts = 1
-      BMAT  = 'G'
-      IF ( Matrix % Lumped ) THEN
-         Mode  =  2
-         SELECT CASE( ListGetString(Solver % Values,'Eigen System Select',stat) )
-         CASE( 'smallest magnitude' )
-              Which = 'SM'
-         CASE( 'largest magnitude')
-              Which = 'LM'
-         CASE( 'smallest real part')
-              Which = 'SR'
-         CASE( 'largest real part')
-              Which = 'LR'
-         CASE( 'smallest imag part' )
-              Which = 'SI'
-         CASE( 'largest imag part' )
-              Which = 'LI'
-         CASE DEFAULT
-              Which = 'SM'
-         END SELECT
-      ELSE
-         Mode  = 3
-         SELECT CASE( ListGetString(Solver % Values,'Eigen System Select',stat) )
-         CASE( 'smallest magnitude' )
-              Which = 'LM'
-         CASE( 'largest magnitude')
-              Which = 'SM'
-         CASE( 'smallest real part')
-              Which = 'LR'
-         CASE( 'largest real part')
-              Which = 'SR'
-         CASE( 'smallest imag part' )
-              Which = 'LI'
-         CASE( 'largest imag part' )
-              Which = 'SI'
-         CASE DEFAULT
-              Which = 'LM'
-         END SELECT
-      END IF
+
+      CALL ArpackSetWhich( Solver % Values, Matrix % Lumped, Mode, Which )
 
       Maxitr = ListGetInteger( Solver % Values, 'Eigen System Max Iterations', stat )
       IF ( .NOT. stat ) Maxitr = 300
-!
+
       IPARAM = 0
       IPARAM(1) = ishfts
-      IPARAM(3) = maxitr 
+      IPARAM(3) = maxitr
+
+      ! The generalized mode of ARPACK uses the M-inner product and so needs M to be
+      ! Hermitian positive semidefinite. If this cannot be guaranteed, use instead the
+      ! Euclidean inner product and apply ARPACK to the standard eigenvalue problem
+      ! for OP = (A-sigma*M)^{-1}*M. The eigenvalues are then recovered as
+      ! lambda = sigma + 1/theta, with theta an eigenvalue of OP.
+      StandardForm = ListGetLogical(Solver % Values, 'Eigen System Standard Form', stat)
+      IF (StandardForm .AND. .NOT. Matrix % Lumped) THEN
+        BMAT = 'I'
+        Mode = 1
+      ELSE
+        StandardForm = .FALSE.
+        BMAT  = 'G'        
+      END IF
+      CALL Info(Caller, 'The ARPACK routine pznaupd will be called in mode '//I2S(mode), Level=12)
+
       IPARAM(7) = mode
 
       SigmaR = 0.0d0
@@ -916,8 +868,8 @@ CONTAINS
         IF ( .NOT. Stat ) LinIter = 1000
         LinConv = ListGetConstReal( Solver % Values, 'Linear System Convergence Tolerance', stat )
         IF ( .NOT. Stat ) LinConv = 1.0d-9
-!        Preconditiong:
-!        --------------
+!        Preconditioning:
+!        ----------------
         str = ListGetString( Solver % Values, 'Linear System Preconditioning', stat )
 
         k = 0
@@ -957,7 +909,7 @@ CONTAINS
       DO WHILE( ido /= 99 )
 !
 !        %---------------------------------------------%
-!        | Repeatedly call the routine DSAUPD and take | 
+!        | Repeatedly call the routine DSAUPD and take |
 !        | actions indicated by parameter IDO until    |
 !        | either convergence is indicated or maxitr   |
 !        | has been exceeded.                          |
@@ -967,15 +919,13 @@ CONTAINS
 
          IF (ido == -1 .OR. ido == 1) THEN
             iter = iter + 1
-!           WRITE( Message, * ) ' Arnoldi iteration: ', Iter
-!           CALL Info( 'ParallelEigenSolve', Message, Level=5 )
             CALL Info( 'ParallelEigenSolve', '.', .TRUE., Level=5 )
 !---------------------------------------------------------------------
 !             Perform  y <--- OP*x = inv[M]*A*x   (lumped mass)
-!                      ido =-1 inv(A-sigmaR*M)*M*x 
+!                      ido =-1 inv(A-sigmaR*M)*M*x
 !                      ido = 1 inv(A-sigmaR*M)*z
 !---------------------------------------------------------------------
-            IF ( .NOT. Matrix % Lumped .AND. ido == 1 ) THEN
+            IF ( .NOT. Matrix % Lumped .AND. ido == 1 .AND. .NOT. StandardForm ) THEN
                x => WORKD(IPNTR(2):IPNTR(2)+pn-1)
                b => WORKD(IPNTR(3):IPNTR(3)+pn-1)
 
@@ -1111,7 +1061,7 @@ CONTAINS
                b => WORKD(IPNTR(2):IPNTR(2)+PN-1)
                CALL CMGmv( Matrix, x, b, .FALSE., .TRUE. )
             END IF
-         END IF 
+         END IF
 
          IF ( NewSystem .AND. ido /= 2 ) THEN
             IF ( Iterative ) THEN
@@ -1156,12 +1106,12 @@ CONTAINS
 !     | No fatal errors occurred.                 |
 !     | Post-Process using DSEUPD.                |
 !     |                                           |
-!     | Computed eigenvalues may be extracted.    |  
+!     | Computed eigenvalues may be extracted.    |
 !     |                                           |
 !     | Eigenvectors may also be computed now if  |
-!     | desired.  (indicated by rvec = .true.)    | 
+!     | desired.  (indicated by rvec = .true.)    |
 !     %-------------------------------------------%
-!        
+!
 
       d = 0.0_dp
       CALL pzNEUPD ( Matrix % Comm, .TRUE., 'A', Choose, D, V, pn, Sigma, WORKEV, BMAT, pn, &
@@ -1179,7 +1129,7 @@ CONTAINS
 !     | returned in V.                               |
 !     %----------------------------------------------%
 
-      IF (IERR /= 0) THEN 
+      IF (IERR /= 0) THEN
 !
 !        %------------------------------------%
 !        | Error condition:                   |
@@ -1199,8 +1149,19 @@ CONTAINS
       ELSE IF ( kinfo == 3 ) THEN
          CALL Fatal( 'ParallelEigenSolve', &
             'No shifts could be applied during implicit Arnoldi update, try increasing NCV.' )
-      END IF      
+      END IF
 !
+      ! Transform the eigenvalues of OP to those of the original problem:
+      IF (StandardForm) THEN
+        DO i=1,NEIG
+          IF (ABS(D(i)) > TINY(1.0_dp)) THEN
+            D(i) = Sigma + 1.0_dp/D(i)
+          ELSE
+            D(i) = CMPLX(HUGE(1.0_dp), 0.0_dp, KIND=dp)
+          END IF
+        END DO
+      END IF
+
 !     Sort the eigenvalues to ascending order:
 !        ----------------------------------------
       ALLOCATE( Perm(NEIG) )
@@ -1344,7 +1305,7 @@ CONTAINS
        END DO
 
        WRITE( Message, * ) 'Iters: ', i, RNorm
-       CALL Info( 'CGParEigen', Message, Level=4 ) 
+       CALL Info( 'CGParEigen', Message, Level=4 )
 
        DEALLOCATE( Z, P, Q )
 
@@ -1414,8 +1375,6 @@ CONTAINS
           IF ( RNorm < Conv ) EXIT
        END DO
 
-!      WRITE( Message, * ) 'Iters: ', i, RNorm
-!      CALL Info( 'BiCGParEigen', Message, Level=4 ) 
 
 
        DEALLOCATE( Ri,P,V,T,T1,T2,S )
@@ -1504,6 +1463,43 @@ CONTAINS
        END DO
 !------------------------------------------------------------------------------
     END SUBROUTINE CMGmv
+!------------------------------------------------------------------------------
+!> Set ARPACK Which/Mode from "Eigen System Select" keyword.
+!> Lumped (mode 2): natural ordering; shift-invert (mode 3): ordering inverts.
+!------------------------------------------------------------------------------
+  SUBROUTINE ArpackSetWhich( Params, Lumped, Mode, Which )
+    TYPE(ValueList_t), POINTER :: Params
+    LOGICAL,          INTENT(IN)  :: Lumped
+    INTEGER,          INTENT(OUT) :: Mode
+    CHARACTER(LEN=2), INTENT(OUT) :: Which
+    LOGICAL :: stat
+
+    IF ( Lumped ) THEN
+      Mode = 2
+      SELECT CASE( ListGetString( Params, 'Eigen System Select', stat ) )
+      CASE( 'smallest magnitude' ); Which = 'SM'
+      CASE( 'largest magnitude'  ); Which = 'LM'
+      CASE( 'smallest real part' ); Which = 'SR'
+      CASE( 'largest real part'  ); Which = 'LR'
+      CASE( 'smallest imag part' ); Which = 'SI'
+      CASE( 'largest imag part'  ); Which = 'LI'
+      CASE DEFAULT;                 Which = 'SM'
+      END SELECT
+    ELSE
+      Mode = 3
+      SELECT CASE( ListGetString( Params, 'Eigen System Select', stat ) )
+      CASE( 'smallest magnitude' ); Which = 'LM'
+      CASE( 'largest magnitude'  ); Which = 'SM'
+      CASE( 'smallest real part' ); Which = 'LR'
+      CASE( 'largest real part'  ); Which = 'SR'
+      CASE( 'smallest imag part' ); Which = 'LI'
+      CASE( 'largest imag part'  ); Which = 'SI'
+      CASE DEFAULT;                 Which = 'LM'
+      END SELECT
+    END IF
+  END SUBROUTINE ArpackSetWhich
+!------------------------------------------------------------------------------
+
 !------------------------------------------------------------------------------
 END MODULE ParallelEigenSolve
 
