@@ -989,6 +989,11 @@ SUBROUTINE CircuitsAndDynamics( Model,Solver,dt,TransientSimulation )
       Circuits(p) % Asolver => ASolver
     END DO
 
+    DO p=1,n_Circuits
+      CALL InitTerminalCouplings(p)
+    END DO
+    CALL CheckTerminalOverlap()
+
     CALL CheckComponentVariables()
     CALL CheckCircuitSources()
     ! Before the summary, which reports the element counts it produces.
@@ -2737,7 +2742,7 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
   TYPE(Matrix_t), POINTER :: CM
   INTEGER, POINTER :: n_Circuits => Null(), circuit_tot_n => Null()
   TYPE(Circuit_t), POINTER :: Circuits(:)
-  LOGICAL :: Parallel, Found, EigenSystem
+  LOGICAL :: Parallel, Found, EigenSystem, TermHere
   REAL(KIND=dp), POINTER :: px(:)
   TYPE(ValueList_t), POINTER :: CompParams
   CHARACTER(LEN=MAX_NAME_LEN) :: CoilType
@@ -2829,6 +2834,11 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
     ! Before the summary, which reports the element counts it produces.
     CALL BuildComponentElementLists()
     CALL CircuitsSummary()
+    DO p=1,n_Circuits
+      CALL InitTerminalCouplings(p)
+    END DO
+    CALL CheckTerminalOverlap()
+
     ! DEV-1491: at DC the foil / flat wire circuit source is not discretely
     ! solenoidal (V varies over the component), so the edge-only A system is
     ! singular AND inconsistent and the linear solver stalls on a residual
@@ -2889,6 +2899,22 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
     CALL AddComponentEquationsAndCouplings(p, max_element_dofs)
   END DO
   Asolver % Matrix % AddMatrix => CM
+
+  ! The field solver adds the terminal couplings to the circuit equations as they are here.
+  ! Only the components of this solver's circuits: another field solver may have its own.
+  TermHere = .FALSE.
+  DO i=1,n_Circuits
+    DO j=1,Circuits(i) % n_comp
+      IF (ComponentTerminalCoupled(Model % Components(Circuits(i) % Components(j) % ComponentId) % Values)) &
+          TermHere = .TRUE.
+    END DO
+  END DO
+  IF (TermHere) THEN
+    IF (.NOT. ASSOCIATED(CM % BulkValues)) ALLOCATE(CM % BulkValues(SIZE(CM % Values)))
+    IF (.NOT. ASSOCIATED(CM % BulkRHS)) ALLOCATE(CM % BulkRHS(SIZE(CM % RHS)))
+    CM % BulkValues = CM % Values
+    CM % BulkRHS = CM % RHS
+  END IF
 
   IF(ASSOCIATED(CM)) THEN
     IF(  CM % Format == MATRIX_LIST ) CALL List_toCRSMatrix(CM)
@@ -3204,6 +3230,13 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
       ! nothing further to assemble for it.
       IF (Comp % ComponentType == 'resistor') CYCLE
 
+      ! A terminal-coupled coil meets the field through its terminals, which the field
+      ! solver stamps.
+      IF (ComponentTerminalCoupled(CompParams)) THEN
+        CALL AddTerminalConductance(Comp, CompParams, nn)
+        CYCLE
+      END IF
+
       ! See the note in the transient driver: the component's own element lists,
       ! walked backwards to preserve the previous order.
       DO qi=SIZE(Comp % ElemIdx),1,-1
@@ -3250,6 +3283,51 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
     END IF
 !------------------------------------------------------------------------------
    END SUBROUTINE AddComponentEquationsAndCouplings
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> DC conductance of the bodies of a terminal-coupled coil, where the W potential of
+!> the coil is there: int sigma |grad W|^2, as Add_massive has it.
+!------------------------------------------------------------------------------
+   SUBROUTINE AddTerminalConductance(Comp, CompParams, nn)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Component_t), POINTER :: Comp
+    TYPE(ValueList_t), POINTER :: CompParams
+    INTEGER, INTENT(IN) :: nn
+    TYPE(Variable_t), POINTER :: Wpot
+    TYPE(Element_t), POINTER :: Element
+    TYPE(Nodes_t), SAVE :: Nodes
+    TYPE(GaussIntegrationPoints_t) :: IP
+    COMPLEX(KIND=dp) :: Tcoef(3,3,nn)
+    REAL(KIND=dp) :: Basis(nn), dBasisdx(nn,3), Wbase(nn), detJ, g(3), Sigma(3,3)
+    INTEGER :: q, n, t, i, j
+    LOGICAL :: stat
+
+    CALL GetWPotentialVar(Wpot, Quiet=.TRUE.)
+    IF (.NOT. ASSOCIATED(Wpot)) RETURN
+    DO q=GetNOFActive(),1,-1
+      Element => GetActiveElement(q)
+      IF (.NOT. ElAssocToComp(Element, Comp)) CYCLE
+      n = GetElementNOFNodes(Element)
+      Tcoef(:,:,1:n) = GetCMPLXElectricConductivityTensor(Element, n, .TRUE., 'massive')
+      CALL GetCoilWBase(Element, n, CompParams, Wbase, Wpot)
+      CALL GetElementNodes(Nodes, Element)
+      IP = GaussPoints(Element)
+      DO t=1,IP % n
+        stat = ElementInfo(Element, Nodes, IP % U(t), IP % V(t), IP % W(t), detJ, Basis, dBasisdx)
+        g = MATMUL(Wbase(1:n), dBasisdx(1:n,:))
+        DO i=1,3
+          DO j=1,3
+            Sigma(i,j) = SUM(REAL(Tcoef(i,j,1:n)) * Basis(1:n))
+          END DO
+        END DO
+        Comp % Conductance = Comp % Conductance + IP % s(t) * detJ * Comp % VoltageFactor * &
+            SUM(g * MATMUL(Sigma, g))
+      END DO
+    END DO
+!------------------------------------------------------------------------------
+   END SUBROUTINE AddTerminalConductance
 !------------------------------------------------------------------------------
 
 !------------------------------------------------------------------------------

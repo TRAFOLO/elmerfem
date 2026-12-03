@@ -3632,6 +3632,46 @@ CONTAINS
 
 
 !------------------------------------------------------------------------------
+!> 'Mumps Null Pivot Tolerance' is relative to the largest entry of the matrix, so
+!> with circuit equations it also takes their small pivots for null pivots and
+!> sets currents and voltages to zero, without a sign in the residual. Such a
+!> system gets the diagonal shift with refinement instead.
+!------------------------------------------------------------------------------
+  SUBROUTINE MumpsNullPivotsToShift( Solver, A )
+!------------------------------------------------------------------------------
+    TYPE(Solver_t) :: Solver
+    TYPE(Matrix_t) :: A
+!------------------------------------------------------------------------------
+    REAL(KIND=dp), PARAMETER :: Shift = 1.0e-10_dp
+    LOGICAL :: Found
+    TYPE(CircuitModel_t), POINTER :: Ckt
+    INTEGER :: HasCircuit, HasAny, i, ierr
+
+    ! A partition without circuit equations has no circuit matrix, all decide alike.
+    HasCircuit = 0
+    IF ( ASSOCIATED(CurrentModel % CircuitModels) ) THEN
+      DO i = 1, SIZE(CurrentModel % CircuitModels)
+        Ckt => CurrentModel % CircuitModels(i)
+        IF ( Ckt % SolverId == 0 .OR. .NOT. ASSOCIATED(Ckt % CircuitMatrix) ) CYCLE
+        IF ( .NOT. ASSOCIATED(Ckt % ASolver) ) CYCLE
+        IF ( Ckt % ASolver % SolverId == Solver % SolverId ) HasCircuit = 1
+      END DO
+    END IF
+    CALL MPI_ALLREDUCE( HasCircuit, HasAny, 1, MPI_INTEGER, MPI_MAX, A % Comm, ierr )
+    IF ( HasAny == 0 ) RETURN
+    IF ( .NOT. ListGetLogical( Solver % Values, 'Mumps Null Pivot Detection', Found ) ) RETURN
+    IF ( ListGetConstReal( Solver % Values, 'Mumps Null Pivot Tolerance', Found ) <= 0.0_dp ) RETURN
+    IF ( ListCheckPresent( Solver % Values, 'Mumps Diagonal Regularization' ) ) RETURN
+    CALL Warn( 'MumpsNullPivotsToShift', '"Mumps Null Pivot Tolerance" drops circuit equations: '// &
+        '"Mumps Diagonal Regularization" is used instead of the null pivot detection' )
+    CALL ListAddLogical( Solver % Values, 'Mumps Null Pivot Detection', .FALSE. )
+    CALL ListAddConstReal( Solver % Values, 'Mumps Diagonal Regularization', Shift )
+!------------------------------------------------------------------------------
+  END SUBROUTINE MumpsNullPivotsToShift
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
 !> The rows that 'Mumps Diagonal Regularization' leaves unshifted: with
 !> 'Mumps Regularize Nodal Dofs = False' the rows of the dofs of the variable's
 !> mesh nodes (the scalar potential of the A-V solvers, whose gauge freedom the
@@ -4110,6 +4150,7 @@ CONTAINS
   ! direct mapping is available. One binary, one keyword, everything else equal.
   UseGathered = ListGetLogical( Solver % Values, &
           'Linear System Mumps Gathered Solution', stat )
+  CALL MumpsNullPivotsToShift( Solver, A )
 
   ! A singular but consistent system (the A-V system without a gauge) leaves MUMPS
   ! with zero pivots. The factorization then gets a small diagonal shift and the

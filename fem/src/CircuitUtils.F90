@@ -3413,6 +3413,143 @@ CONTAINS
   END SUBROUTINE ComputeFoilSheetDcResistance
 !------------------------------------------------------------------------------
 
+!------------------------------------------------------------------------------
+!> A massive coil may meet the circuit at its terminal faces instead of through the
+!> W potential. InitTerminalCouplings decides this, once for all solvers.
+!------------------------------------------------------------------------------
+  FUNCTION ComponentTerminalCoupled(CompParams) RESULT(Coupled)
+!------------------------------------------------------------------------------
+    TYPE(ValueList_t), POINTER :: CompParams
+    LOGICAL :: Coupled
+    LOGICAL :: Found
+
+    Coupled = .FALSE.
+    IF (.NOT. ASSOCIATED(CompParams)) RETURN
+    Coupled = ListGetLogical(CompParams, 'Terminal Coupling Active', Found)
+!------------------------------------------------------------------------------
+  END FUNCTION ComponentTerminalCoupled
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> The circuit potentials of the terminal dofs: Tie is the ValueId of the circuit
+!> variable a nodal dof is tied to, -1 at ground, 0 elsewhere; its potential is
+!> Factor times the variable.
+!------------------------------------------------------------------------------
+  SUBROUTINE GetTerminalTies(Ckt, Tie, Factor)
+!------------------------------------------------------------------------------
+    TYPE(CircuitModel_t), POINTER :: Ckt
+    INTEGER :: Tie(:)
+    REAL(KIND=dp) :: Factor(:)
+    TYPE(Component_t), POINTER :: Comp
+    INTEGER :: p, c
+
+    Tie = 0
+    Factor = 1._dp
+    DO p = 1, Ckt % n_Circuits
+      DO c = 1, Ckt % Circuits(p) % n_comp
+        Comp => Ckt % Circuits(p) % Components(c)
+        IF (.NOT. ALLOCATED(Comp % PlusDofs)) CYCLE
+        Tie(Comp % PlusDofs) = -1
+        IF (ASSOCIATED(Comp % PlusVar)) Tie(Comp % PlusDofs) = Comp % PlusVar % ValueId
+        IF (ASSOCIATED(Comp % PlusVar, Comp % vvar)) Factor(Comp % PlusDofs) = Comp % VoltageFactor
+        Tie(Comp % MinusDofs) = -1
+        IF (ASSOCIATED(Comp % MinusVar)) Tie(Comp % MinusDofs) = Comp % MinusVar % ValueId
+      END DO
+    END DO
+!------------------------------------------------------------------------------
+  END SUBROUTINE GetTerminalTies
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Spreads the node marks Mark > 0 to the copies of the nodes on the other
+!> partitions. The global numbers are gathered over the ranks ParallelReduction
+!> sums over. Not with ParallelSumNodalVector: in the circuit solver, which has no
+!> matrix, its neighbour exchange runs on the neighbour lists of whichever solver
+!> ran last on each rank, and hung.
+!------------------------------------------------------------------------------
+  SUBROUTINE SpreadNodeMarks(Mesh, Mark)
+!------------------------------------------------------------------------------
+    TYPE(Mesh_t), POINTER :: Mesh
+    REAL(KIND=dp) :: Mark(:)
+    INTEGER, ALLOCATABLE :: LocIds(:), AllIds(:), Order(:), Counts(:), Displ(:)
+    INTEGER :: i, nLoc, nAll, nPE, comm, ierr
+
+    comm = ParEnv % ActiveComm
+    IF (COUNT(ParEnv % Active) <= 0) comm = ELMER_COMM_WORLD
+    CALL MPI_COMM_SIZE(comm, nPE, ierr)
+    ALLOCATE(Counts(nPE), Displ(nPE))
+    nLoc = COUNT(Mark(1:Mesh % NumberOfNodes) > 0._dp)
+    ALLOCATE(LocIds(MAX(nLoc,1)))
+    LocIds(1:nLoc) = PACK(Mesh % ParallelInfo % GlobalDOFs(1:Mesh % NumberOfNodes), &
+        Mark(1:Mesh % NumberOfNodes) > 0._dp)
+    CALL MPI_ALLGATHER(nLoc, 1, MPI_INTEGER, Counts, 1, MPI_INTEGER, comm, ierr)
+    nAll = SUM(Counts)
+    Displ(1) = 0
+    DO i = 2, nPE
+      Displ(i) = Displ(i-1) + Counts(i-1)
+    END DO
+    ALLOCATE(AllIds(MAX(nAll,1)), Order(MAX(nAll,1)))
+    AllIds = 0
+    Order = 0
+    CALL MPI_ALLGATHERV(LocIds, nLoc, MPI_INTEGER, AllIds, Counts, Displ, MPI_INTEGER, comm, ierr)
+    CALL SortI(nAll, AllIds, Order)
+    DO i = 1, Mesh % NumberOfNodes
+      IF (SearchI(nAll, AllIds, Mesh % ParallelInfo % GlobalDOFs(i)) > 0) Mark(i) = 1._dp
+    END DO
+!------------------------------------------------------------------------------
+  END SUBROUTINE SpreadNodeMarks
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Nodal dofs (Perm numbering) of the nodes of boundary condition BCid, on every
+!> partition that holds such a node, also where it has no face of the boundary.
+!------------------------------------------------------------------------------
+  SUBROUTINE GetBoundaryNodalDofs(BCid, Mesh, Perm, Dofs)
+!------------------------------------------------------------------------------
+    INTEGER :: BCid
+    TYPE(Mesh_t), POINTER :: Mesh
+    INTEGER, POINTER :: Perm(:)
+    INTEGER, ALLOCATABLE :: Dofs(:)
+    TYPE(Element_t), POINTER :: Element
+    REAL(KIND=dp), ALLOCATABLE :: Mark(:)
+    LOGICAL, ALLOCATABLE :: Seen(:)
+    INTEGER :: t, n, i, j
+
+    ALLOCATE(Mark(Mesh % NumberOfNodes))
+    Mark = 0._dp
+    DO t = Mesh % NumberOfBulkElements + 1, &
+        Mesh % NumberOfBulkElements + Mesh % NumberOfBoundaryElements
+      Element => Mesh % Elements(t)
+      IF (GetBCId(Element) /= BCid) CYCLE
+      n = Element % TYPE % NumberOfNodes
+      Mark(Element % NodeIndexes(1:n)) = 1._dp
+    END DO
+    IF (ParEnv % PEs > 1 .AND. .NOT. Mesh % SingleMesh) CALL SpreadNodeMarks(Mesh, Mark)
+
+    ! A conforming boundary gives two nodes one dof, possibly of opposite sign.
+    IF (ASSOCIATED(Mesh % PeriodicPerm)) THEN
+      DO i = 1, Mesh % NumberOfNodes
+        j = Mesh % PeriodicPerm(i)
+        IF (j <= 0) CYCLE
+        IF (j > Mesh % NumberOfNodes) CYCLE
+        IF (Mark(i) > 0._dp .OR. Mark(j) > 0._dp) CALL Fatal('GetBoundaryNodalDofs', &
+            'Boundary condition '//I2S(BCid)//' is a circuit terminal that touches a conforming boundary')
+      END DO
+    END IF
+
+    ! The nodal slots come first in Perm, MaxNDOFs of them for every node.
+    ALLOCATE(Seen(MAX(0,MAXVAL(Perm))))
+    Seen = .FALSE.
+    DO i = 1, Mesh % NumberOfNodes
+      j = Perm(Mesh % MaxNDOFs * (i-1) + 1)
+      IF (Mark(i) > 0._dp .AND. j > 0) Seen(j) = .TRUE.
+    END DO
+    Dofs = PACK([(i, i=1,SIZE(Seen))], Seen)
+!------------------------------------------------------------------------------
+  END SUBROUTINE GetBoundaryNodalDofs
+!------------------------------------------------------------------------------
+
+
 END MODULE CircuitUtils
 
 
@@ -4212,9 +4349,8 @@ END FUNCTION isComponentName
   TYPE(Nodes_t), SAVE :: Nodes
   TYPE(GaussIntegrationPoints_t) :: IP
   REAL(KIND=dp), ALLOCATABLE :: OnElectrode(:), Basis(:), dBasisdx(:,:), Wbase(:), s(:)
-  INTEGER, ALLOCATABLE :: LocIds(:), AllIds(:), Order(:), Counts(:), Displ(:)
   REAL(KIND=dp) :: detJ, w(3), GradS(3)
-  INTEGER :: i, k, t, n, nmax, nLoc, nAll, nPE, comm, ierr
+  INTEGER :: k, t, n, nmax
   LOGICAL :: Found, Stat, Parallel
 
   Flux = 0._dp
@@ -4242,32 +4378,7 @@ END FUNCTION isComponentName
     OnElectrode(Element % NodeIndexes(1:n)) = 1._dp
   END DO
   ! A bulk element may touch the electrode only through nodes it shares with another partition.
-  ! Their global numbers are gathered over the ranks ParallelReduction sums over. Not with
-  ! ParallelSumNodalVector: in the circuit solver, which has no matrix, its neighbour exchange
-  ! runs on the neighbour lists of whichever solver ran last on each rank, and hung.
-  IF (Parallel) THEN
-    comm = ParEnv % ActiveComm
-    IF (COUNT(ParEnv % Active) <= 0) comm = ELMER_COMM_WORLD
-    CALL MPI_COMM_SIZE(comm, nPE, ierr)
-    ALLOCATE(Counts(nPE), Displ(nPE))
-    nLoc = COUNT(OnElectrode > 0._dp)
-    ALLOCATE(LocIds(MAX(nLoc,1)))
-    LocIds(1:nLoc) = PACK(Mesh % ParallelInfo % GlobalDOFs(1:Mesh % NumberOfNodes), OnElectrode > 0._dp)
-    CALL MPI_ALLGATHER(nLoc, 1, MPI_INTEGER, Counts, 1, MPI_INTEGER, comm, ierr)
-    nAll = SUM(Counts)
-    Displ(1) = 0
-    DO i = 2, nPE
-      Displ(i) = Displ(i-1) + Counts(i-1)
-    END DO
-    ALLOCATE(AllIds(MAX(nAll,1)), Order(MAX(nAll,1)))
-    AllIds = 0
-    Order = 0
-    CALL MPI_ALLGATHERV(LocIds, nLoc, MPI_INTEGER, AllIds, Counts, Displ, MPI_INTEGER, comm, ierr)
-    CALL SortI(nAll, AllIds, Order)
-    DO i = 1, Mesh % NumberOfNodes
-      IF (SearchI(nAll, AllIds, Mesh % ParallelInfo % GlobalDOFs(i)) > 0) OnElectrode(i) = 1._dp
-    END DO
-  END IF
+  IF (Parallel) CALL SpreadNodeMarks(Mesh, OnElectrode)
 
   nmax = Mesh % MaxElementDOFs
   ALLOCATE(Basis(nmax), dBasisdx(nmax,3), Wbase(nmax), s(nmax))
@@ -4627,6 +4738,546 @@ END FUNCTION isComponentName
 
 !------------------------------------------------------------------------------
   END SUBROUTINE WriteCoeffVectorsForCircVariables
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Terminal coupling of massive coils: their two terminal faces are equipotentials of
+!> the circuit. It is on for open massive coils of the 3D harmonic A-V solver with
+!> 'Electrodynamics Model', and 'Terminal Coupling' of the component switches it on
+!> or off in any other case. The faces are the boundary conditions with W = 1 (plus)
+!> and W = 0 (minus) that belong to the coil, 'Electrode Boundaries(2) = plus minus'
+!> (boundary condition numbers) overrides them. The nodes are the node potentials
+!> u_* of the voltage equation of the coil, v_component = u_plus - u_minus, the names
+!> 'Positive Node' and 'Negative Node' override them; a missing one is ground. Without
+!> such an equation the coil voltage drives the plus face and the minus face is
+!> grounded. What is not clear is an error, never a guess.
+!> The current into the plus face is i_component;
+!> the current into the minus face differs from -i_component by the displacement
+!> current, which enters the current balance row of the minus node. That row is the
+!> one with a negative coefficient of i_component: the balance rows count currents
+!> that leave a node as positive. The field solver stamps the coupling
+!> (StampTerminalCouplings in WhitneyAVHarmonicSolver).
+!------------------------------------------------------------------------------
+  SUBROUTINE InitTerminalCouplings(CId)
+!------------------------------------------------------------------------------
+    USE CircuitUtils
+    IMPLICIT NONE
+    INTEGER :: CId
+
+    TYPE(Circuit_t), POINTER :: Circuit
+    TYPE(Component_t), POINTER :: Comp
+    TYPE(Solver_t), POINTER :: ASolver
+    TYPE(ValueList_t), POINTER :: CompParams
+    INTEGER, POINTER :: Electrodes(:)
+    CHARACTER(:), ALLOCATABLE :: PlusName, MinusName, Who
+    INTEGER :: CompInd, jv, ji, jp, jm, rMinus, nMinus
+    LOGICAL :: Found, HasPlus, HasMinus, MinusGround, Active, Named
+    LOGICAL, ALLOCATABLE :: IsNode(:)
+    INTEGER, ALLOCATABLE :: WKind(:), Hits(:,:)
+    INTEGER :: k, Faces(2)
+    CHARACTER(*), PARAMETER :: Caller = 'InitTerminalCouplings'
+
+    Circuit => CurrentModel % CircuitModel % Circuits(CId)
+    ASolver => CurrentModel % CircuitModel % ASolver
+    ALLOCATE(IsNode(Circuit % n))
+    DO k = 1, Circuit % n
+      IsNode(k) = LowerCase(Circuit % names(k)(1:2)) == 'u_'
+    END DO
+    DO CompInd = 1, Circuit % n_comp
+      Comp => Circuit % Components(CompInd)
+      CompParams => CurrentModel % Components(Comp % ComponentId) % Values
+      Who = 'Component '//I2S(Comp % ComponentId)//': '
+      Active = WantsTerminals()
+      CALL ListAddLogical(CompParams, 'Terminal Coupling Active', Active)
+      IF (ALLOCATED(Comp % PlusDofs)) DEALLOCATE(Comp % PlusDofs)
+      IF (ALLOCATED(Comp % MinusDofs)) DEALLOCATE(Comp % MinusDofs)
+      IF (.NOT. Active) CYCLE
+      IF (Comp % ComponentType == 'resistor' .OR. Comp % CoilType /= 'massive') CALL Fatal(Caller, &
+          Who//'"Terminal Coupling" needs a massive coil')
+      IF (CoordinateSystemDimension() /= 3 .OR. ASolver % Variable % DOFs /= 2) CALL Fatal(Caller, &
+          Who//'"Terminal Coupling" needs the 3D harmonic A-V solver')
+      IF (ListGetLogical(CompParams, 'Coil Closed', Found) .OR. &
+          ListGetLogical(CompParams, 'London Equations', Found)) CALL Fatal(Caller, &
+          Who//'"Terminal Coupling" does not support closed or London coils')
+      IF ((Comp % i_multiplier_re /= 0._dp .AND. Comp % i_multiplier_re /= 1._dp) .OR. &
+          Comp % i_multiplier_im /= 0._dp) CALL Fatal(Caller, &
+          Who//'"Terminal Coupling" does not support a current multiplier')
+
+      ! As read with the component: the given pair, or the ends of an extruded coil.
+      Electrodes => Comp % ElBoundaries
+      Found = ASSOCIATED(Electrodes)
+      IF (Found) THEN
+        IF (SIZE(Electrodes) /= 2) CALL Fatal(Caller, Who//'"Electrode Boundaries" must be two boundary conditions')
+        IF (ANY(Electrodes < 1 .OR. Electrodes > CurrentModel % NumberOfBCs)) CALL Fatal(Caller, &
+            Who//'"Electrode Boundaries" names a boundary condition that does not exist')
+        Faces = Electrodes
+      ELSE
+        IF (.NOT. ALLOCATED(Hits)) CALL MatchTerminalFaces(WKind, Hits)
+        Faces(1) = OwnFace(1, 'plus terminal (W = 1)')
+        Faces(2) = OwnFace(0, 'minus terminal (W = 0)')
+      END IF
+      CALL GetTerminalDofs(Faces(1), Comp % PlusDofs)
+      CALL GetTerminalDofs(Faces(2), Comp % MinusDofs)
+
+      PlusName = ListGetString(CompParams, 'Positive Node', HasPlus)
+      MinusName = ListGetString(CompParams, 'Negative Node', HasMinus)
+
+      jv = VariableIndex(Comp % vvar)
+      ji = VariableIndex(Comp % ivar)
+      rMinus = MinusBalanceRow(jv, ji, nMinus)
+      IF (nMinus > 1) CALL Fatal(Caller, Who//'several current balance rows take its minus terminal current')
+
+      Comp % PlusVar => Comp % vvar
+      Comp % MinusVar => Null()
+      Comp % MinusKcl => Null()
+      jp = 0
+      jm = 0
+      Named = HasPlus .OR. HasMinus
+      IF (Named) THEN
+        ! One of the two names: the equations give the other.
+        IF (.NOT. (HasPlus .AND. HasMinus)) Found = FindNodes(jv, jp, jm)
+        IF (HasPlus) jp = NodeIndex(PlusName, HasPlus, Who//'Positive Node')
+        IF (HasMinus) jm = NodeIndex(MinusName, HasMinus, Who//'Negative Node')
+        IF (.NOT. KvlMatches(jv, jp, jm)) CALL Fatal(Caller, &
+            Who//'no circuit equation says v_component = Positive Node - Negative Node')
+      ELSE
+        Named = FindNodes(jv, jp, jm)
+        ! A coil from a node to ground with a voltage factor takes its own voltage.
+        IF (Named .AND. jm == 0 .AND. Comp % VoltageFactor /= 1._dp) Named = .FALSE.
+      END IF
+      IF (Named) THEN
+        IF (Comp % VoltageFactor /= 1._dp) CALL Fatal(Caller, &
+            Who//'the nodes of the circuit need "Circuit Equation Voltage Factor" = 1')
+        Comp % PlusVar => Null()
+        IF (jp > 0) Comp % PlusVar => Circuit % CircuitVariables(jp)
+        IF (jm > 0) Comp % MinusVar => Circuit % CircuitVariables(jm)
+      END IF
+      MinusGround = .NOT. ASSOCIATED(Comp % MinusVar)
+      IF (MinusGround .AND. nMinus > 0) CALL Fatal(Caller, Who// &
+          'its minus terminal is at circuit ground but a current balance row takes its current')
+      IF (.NOT. MinusGround .AND. nMinus == 0) CALL Fatal(Caller, &
+          Who//'no current balance row takes the current of its Negative Node')
+      IF (.NOT. MinusGround) THEN
+        IF (ANY(Circuit % Mre(rMinus,:) /= 0._dp .OR. Circuit % Mim(rMinus,:) /= 0._dp)) CALL Fatal(Caller, &
+            Who//'the current balance row of its Negative Node has complex multipliers (Mre, Mim)')
+        IF (.NOT. RowOfNode(rMinus, jm)) CALL Fatal(Caller, Who//'the balance row with a negative coefficient '// &
+            'of its current is not that of its Negative Node: the rows must count currents that leave a node as positive')
+        Comp % MinusKcl => Circuit % CircuitVariables(rMinus)
+        Comp % MinusKclCoeff = Circuit % B(rMinus, ji)
+      END IF
+      CALL Info(Caller, Who//'terminals coupled to the circuit: boundary conditions '//I2S(Faces(1))//' (plus) and '// &
+          I2S(Faces(2))//' (minus), nodes '//NodeName(Comp % PlusVar)//' and '//NodeName(Comp % MinusVar), Level=4)
+    END DO
+    CALL ShuntFloatingNodes()
+
+  CONTAINS
+
+    ! Is this coil coupled through its terminals?
+    FUNCTION WantsTerminals() RESULT(Wants)
+      LOGICAL :: Wants
+      LOGICAL :: Given, Suits
+
+      Wants = ListGetLogical(CompParams, 'Terminal Coupling', Given)
+      IF (Given) RETURN
+      IF (.NOT. Circuit % Harmonic .OR. Comp % ComponentType == 'resistor') RETURN
+      IF (CoordinateSystemDimension() /= 3 .OR. ASolver % Variable % DOFs /= 2) RETURN
+      IF (.NOT. ListGetLogical(ASolver % Values, 'Electrodynamics Model', Given)) RETURN
+      Suits = Comp % CoilType == 'massive'
+      IF (ListGetLogical(CompParams, 'Coil Closed', Given)) Suits = .FALSE.
+      IF (ListGetLogical(CompParams, 'London Equations', Given)) Suits = .FALSE.
+      Wants = Suits
+      IF (.NOT. Suits) CALL Warn(Caller, Who//'this coil is not coupled to the circuit at its terminals, '// &
+          'its capacitance is missing')
+    END FUNCTION WantsTerminals
+
+    ! The one boundary condition of this kind (1: W = 1, 0: W = 0) that belongs to the coil.
+    FUNCTION OwnFace(Kind, What) RESULT(b)
+      INTEGER :: Kind, b, i, c, cnt
+      CHARACTER(LEN=*) :: What
+      b = 0
+      cnt = 0
+      DO i = 1, CurrentModel % NumberOfBCs
+        IF (WKind(i) /= Kind .OR. Hits(Comp % ComponentId, i) == 0) CYCLE
+        cnt = cnt + 1
+        b = i
+        DO c = 1, CurrentModel % NumberOfComponents
+          IF (c /= Comp % ComponentId .AND. Hits(c, i) > 0) CALL Fatal(Caller, Who//'boundary condition '// &
+              I2S(i)//' is a terminal of component '//I2S(c)//' as well')
+        END DO
+      END DO
+      IF (cnt == 0) CALL Fatal(Caller, Who//'no boundary condition is its '//What//', '// &
+          'which the displacement current needs: set "Electrode Boundaries"')
+      IF (cnt > 1) CALL Fatal(Caller, Who//'several boundary conditions are its '//What)
+    END FUNCTION OwnFace
+
+    FUNCTION NodeName(Pot) RESULT(str)
+      TYPE(CircuitVariable_t), POINTER :: Pot
+      CHARACTER(:), ALLOCATABLE :: str
+      str = 'ground'
+      IF (ASSOCIATED(Pot)) str = TRIM(Circuit % names(VariableIndex(Pot)))
+    END FUNCTION NodeName
+
+    ! Node potentials of the coil voltage, from the source-free equation that has no other
+    ! variables than the coil voltage and node potentials.
+    FUNCTION FindNodes(jv, jp, jm) RESULT(Ok)
+      INTEGER :: jv, jp, jm, i, j, p1, m1, nRows
+      LOGICAL :: Ok, Fits
+      nRows = 0
+      DO i = 1, Circuit % n
+        IF (Circuit % B(i,jv) == 0._dp) CYCLE
+        IF (ANY(Circuit % A(i,:) /= 0._dp)) CYCLE
+        IF (ANY(Circuit % Mre(i,:) /= 0._dp .OR. Circuit % Mim(i,:) /= 0._dp)) CYCLE
+        IF (LEN_TRIM(Circuit % Source(i)) > 0) CYCLE
+        Fits = .TRUE.
+        p1 = 0
+        m1 = 0
+        DO j = 1, Circuit % n
+          IF (j == jv .OR. Circuit % B(i,j) == 0._dp) CYCLE
+          IF (.NOT. IsNode(j)) THEN
+            Fits = .FALSE.
+          ELSE IF (Circuit % B(i,j) == -Circuit % B(i,jv) .AND. p1 == 0) THEN
+            p1 = j
+          ELSE IF (Circuit % B(i,j) == Circuit % B(i,jv) .AND. m1 == 0) THEN
+            m1 = j
+          ELSE
+            Fits = .FALSE.
+          END IF
+        END DO
+        IF (.NOT. Fits) CYCLE
+        nRows = nRows + 1
+        IF (nRows > 1 .AND. (p1 /= jp .OR. m1 /= jm)) CALL Fatal(Caller, &
+            Who//'two voltage equations give it different circuit nodes')
+        jp = p1
+        jm = m1
+      END DO
+      Ok = nRows > 0
+    END FUNCTION FindNodes
+
+    ! Without displacement current nothing ties a circuit without a path to ground to the
+    ! field, so its potential is free. One node of each such part of the circuit gets a small
+    ! conductance to ground, too small to carry a current that matters, as the part may
+    ! still be grounded in the field. CheckShunts finds the currents that only it could carry.
+    SUBROUTINE ShuntFloatingNodes()
+      INTEGER :: Group(Circuit % n), Nodes(Circuit % n), i, j, k, m, g
+      LOGICAL :: Given, Driven(Circuit % n), Harmonic
+
+      ! Only a harmonic run: without a frequency GetAngularFrequency reads the active
+      ! elements of the circuit solver, which has none.
+      Harmonic = .FALSE.
+      IF (Circuit % Harmonic) Harmonic = GetAngularFrequency() > 0._dp
+      IF (Harmonic) THEN
+        IF (ListGetLogical(ASolver % Values, 'Electrodynamics Model', Given)) RETURN
+        IF (ListGetLogical(ASolver % Values, 'Darwin Model', Given)) RETURN
+      END IF
+
+      ! Group(i) > 0 for node potentials; group 0 has a path to ground.
+      Group = -1
+      DO i = 1, Circuit % n
+        IF (LowerCase(Circuit % names(i)(1:2)) == 'u_') Group(i) = i
+        DO j = 1, Circuit % n_comp
+          IF (ASSOCIATED(Circuit % Components(j) % PlusVar, Circuit % CircuitVariables(i)) .AND. &
+              .NOT. Circuit % CircuitVariables(i) % isVvar) Group(i) = i
+          IF (ASSOCIATED(Circuit % Components(j) % MinusVar, Circuit % CircuitVariables(i))) Group(i) = i
+        END DO
+      END DO
+      ! Voltages of the branches whose current is given: they neither ground nor link nodes.
+      Driven = .FALSE.
+      DO i = 1, Circuit % n
+        IF (LEN_TRIM(Circuit % Source(i)) == 0) CYCLE
+        IF (COUNT(Circuit % B(i,:) /= 0._dp) /= 1 .OR. ANY(Circuit % A(i,:) /= 0._dp)) CYCLE
+        j = MAXLOC(ABS(Circuit % B(i,:)), 1)
+        IF (Circuit % CircuitVariables(j) % isIvar) CYCLE
+        IF (LowerCase(Circuit % names(j)(1:2)) /= 'i_') CYCLE
+        DO k = 1, Circuit % n
+          IF (LowerCase(Circuit % names(k)(1:2)) == 'v_' .AND. &
+              Circuit % names(k)(3:) == Circuit % names(j)(3:)) Driven(k) = .TRUE.
+        END DO
+      END DO
+
+      ! The voltage equation of a branch links its two nodes, or grounds its one node.
+      DO i = 1, Circuit % n
+        Given = .FALSE.
+        m = 0
+        DO j = 1, Circuit % n
+          IF (Circuit % B(i,j) == 0._dp) CYCLE
+          IF (LowerCase(Circuit % names(j)(1:2)) == 'v_') Given = .TRUE.
+          IF (Group(j) < 0) CYCLE
+          m = m + 1
+          Nodes(m) = j
+        END DO
+        IF (m == 0 .OR. .NOT. Given) CYCLE
+        IF (ANY(Driven .AND. Circuit % B(i,:) /= 0._dp)) CYCLE
+        g = 0
+        IF (m == 2) g = MINVAL(Group(Nodes(1:2)))
+        DO k = 1, m
+          j = Group(Nodes(k))
+          IF (j /= g) WHERE (Group == j) Group = g
+        END DO
+      END DO
+
+      DO CompInd = 1, Circuit % n_comp
+        Comp => Circuit % Components(CompInd)
+        IF (.NOT. ASSOCIATED(Comp % MinusKcl)) CYCLE
+        j = VariableIndex(Comp % MinusVar)
+        g = Group(j)
+        IF (g <= 0) CYCLE
+        IF (.NOT. ListGetLogical(ASolver % Values, 'Export Lagrange Multiplier', Given)) CALL Fatal(Caller, &
+            'A circuit without a path to ground needs "Export Lagrange Multiplier = True"')
+        Comp % MinusKcl % ShuntNode => Comp % MinusVar
+        WHERE (Group == g) Group = 0
+        CALL Info(Caller, 'Circuit '//I2S(CId)//' has no path to ground: potentials are relative to '// &
+            TRIM(Circuit % names(j)), Level=4)
+      END DO
+    END SUBROUTINE ShuntFloatingNodes
+
+    SUBROUTINE GetTerminalDofs(BCid, Dofs)
+      INTEGER :: BCid
+      INTEGER, ALLOCATABLE :: Dofs(:)
+      REAL(KIND=dp) :: cnt
+      CALL GetBoundaryNodalDofs(BCid, ASolver % Mesh, ASolver % Variable % Perm, Dofs)
+      cnt = SIZE(Dofs)
+      IF (ParEnv % PEs > 1) cnt = ParallelReduction(cnt)
+      IF (cnt <= 0._dp) CALL Fatal(Caller, Who//'no potential on boundary condition '//I2S(BCid))
+    END SUBROUTINE GetTerminalDofs
+
+    ! Index of a circuit variable in the tableau.
+    FUNCTION VariableIndex(Cvar) RESULT(ind)
+      TYPE(CircuitVariable_t), POINTER :: Cvar
+      INTEGER :: ind
+      DO ind = 1, Circuit % n
+        IF (Circuit % CircuitVariables(ind) % ValueId == Cvar % ValueId) RETURN
+      END DO
+      CALL Fatal(Caller, Who//'circuit variable not found')
+    END FUNCTION VariableIndex
+
+    FUNCTION LowerCase(str) RESULT(low)
+      CHARACTER(LEN=*) :: str
+      CHARACTER(LEN=MAX_NAME_LEN) :: low
+      INTEGER :: n
+      low = ' '
+      n = StringToLowerCase(low, str)
+    END FUNCTION LowerCase
+
+    ! Index of the named node potential; 0 is ground.
+    FUNCTION NodeIndex(Name, Given, What) RESULT(ind)
+      CHARACTER(LEN=*) :: Name, What
+      LOGICAL :: Given
+      INTEGER :: ind
+      ind = 0
+      IF (.NOT. Given) RETURN
+      IF (LowerCase(Name) == 'ground') RETURN
+      DO ind = 1, Circuit % n
+        IF (LowerCase(Circuit % names(ind)) == LowerCase(Name)) RETURN
+      END DO
+      CALL Fatal(Caller, What//' "'//TRIM(Name)//'" is not a variable of circuit '//I2S(CId))
+    END FUNCTION NodeIndex
+
+    ! Is there an equation v = u_plus - u_minus?
+    FUNCTION KvlMatches(jv, jp, jm) RESULT(Ok)
+      INTEGER :: jv, jp, jm, i, j
+      LOGICAL :: Ok
+      Ok = .FALSE.
+      DO i = 1, Circuit % n
+        IF (Circuit % B(i,jv) == 0._dp) CYCLE
+        IF (ANY(Circuit % A(i,:) /= 0._dp)) CYCLE
+        IF (ANY(Circuit % Mre(i,:) /= 0._dp .OR. Circuit % Mim(i,:) /= 0._dp)) CYCLE
+        IF (LEN_TRIM(Circuit % Source(i)) > 0) CYCLE
+        Ok = .TRUE.
+        DO j = 1, Circuit % n
+          IF (j == jv) CYCLE
+          IF (j == jp) THEN
+            IF (Circuit % B(i,j) /= -Circuit % B(i,jv)) Ok = .FALSE.
+          ELSE IF (j == jm) THEN
+            IF (Circuit % B(i,j) /= Circuit % B(i,jv)) Ok = .FALSE.
+          ELSE IF (Circuit % B(i,j) /= 0._dp) THEN
+            Ok = .FALSE.
+          END IF
+        END DO
+        IF (Ok) RETURN
+      END DO
+    END FUNCTION KvlMatches
+
+    ! Can this be the balance row of the node? All its branches whose voltage equation is
+    ! found by name (i_x and v_x) must end at the node.
+    FUNCTION RowOfNode(row, node) RESULT(Ok)
+      INTEGER :: row, node, i, j, k
+      LOGICAL :: Ok
+      Ok = .TRUE.
+      DO j = 1, Circuit % n
+        IF (Circuit % B(row,j) == 0._dp) CYCLE
+        DO k = 1, Circuit % n
+          IF (LowerCase(Circuit % names(k)(1:2)) /= 'v_') CYCLE
+          IF (Circuit % names(k)(3:) /= Circuit % names(j)(3:)) CYCLE
+          DO i = 1, Circuit % n
+            IF (Circuit % B(i,k) == 0._dp .OR. LEN_TRIM(Circuit % Source(i)) > 0) CYCLE
+            IF (.NOT. ANY(Circuit % B(i,:) /= 0._dp .AND. IsNode)) CYCLE
+            IF (Circuit % B(i,node) == 0._dp) Ok = .FALSE.
+          END DO
+        END DO
+      END DO
+    END FUNCTION RowOfNode
+
+    ! The current balance row of the coil's minus node: a row of currents only
+    ! that takes the coil current with a negative coefficient. nRows counts them.
+    FUNCTION MinusBalanceRow(jv, ji, nRows) RESULT(row)
+      INTEGER :: jv, ji, nRows, row, i, j
+      LOGICAL :: Balance
+      row = 0
+      nRows = 0
+      DO i = 1, Circuit % n
+        IF (i == jv .OR. Circuit % B(i,ji) >= 0._dp) CYCLE
+        IF (ANY(Circuit % A(i,:) /= 0._dp)) CYCLE
+        ! Alone with a source it is a current drive, alone without one an open end.
+        Balance = COUNT(Circuit % B(i,:) /= 0._dp) > 1 .OR. LEN_TRIM(Circuit % Source(i)) == 0
+        DO j = 1, Circuit % n
+          IF (Circuit % B(i,j) == 0._dp) CYCLE
+          IF (LowerCase(Circuit % names(j)(1:2)) /= 'i_') Balance = .FALSE.
+        END DO
+        IF (.NOT. Balance) CYCLE
+        nRows = nRows + 1
+        row = i
+      END DO
+    END FUNCTION MinusBalanceRow
+!------------------------------------------------------------------------------
+  END SUBROUTINE InitTerminalCouplings
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Which boundary conditions give W, 1 or 0 (WKind, -1 otherwise), and how many of
+!> their faces belong to which massive component (Hits): faces of its bodies, or
+!> with an impedance boundary the faces whose edges lie on it.
+!------------------------------------------------------------------------------
+  SUBROUTINE MatchTerminalFaces(WKind, Hits)
+!------------------------------------------------------------------------------
+    USE CircuitUtils
+    IMPLICIT NONE
+    INTEGER, ALLOCATABLE :: WKind(:), Hits(:,:)
+    TYPE(Variable_t), POINTER :: Wpot
+    TYPE(Mesh_t), POINTER :: Mesh
+    TYPE(Element_t), POINTER :: Element
+    TYPE(ValueList_t), POINTER :: Params
+    INTEGER, POINTER :: Bodies(:), BCs(:)
+    REAL(KIND=dp), ALLOCATABLE :: Mark(:)
+    CHARACTER(:), ALLOCATABLE :: WName
+    TYPE(ValueListEntry_t), POINTER :: ptr
+    REAL(KIND=dp) :: w
+    INTEGER :: b, c, t, n
+    LOGICAL :: Found, Own
+
+    Mesh => CurrentModel % CircuitModel % ASolver % Mesh
+    WName = 'W'
+    CALL GetWPotentialVar(Wpot, Quiet=.TRUE.)
+    ! WPotentialSolver writes its variable W to the field "W Potential".
+    IF (ASSOCIATED(Wpot)) THEN
+      WName = TRIM(Wpot % Name)
+      t = INDEX(WName, ' potential', BACK=.TRUE.)
+      IF (t > 1) WName = WName(1:t-1)
+    END IF
+
+    ALLOCATE(WKind(CurrentModel % NumberOfBCs), Hits(CurrentModel % NumberOfComponents, CurrentModel % NumberOfBCs))
+    ALLOCATE(Mark(Mesh % NumberOfNodes))
+    WKind = -1
+    Hits = 0
+    DO b = 1, CurrentModel % NumberOfBCs
+      ptr => ListFind(CurrentModel % BCs(b) % Values, WName, Found)
+      IF (.NOT. Found) CYCLE
+      IF (ptr % TYPE /= LIST_TYPE_CONSTANT_SCALAR) CYCLE
+      w = ListGetConstReal(CurrentModel % BCs(b) % Values, WName)
+      IF (w == 1._dp) WKind(b) = 1
+      IF (w == 0._dp) WKind(b) = 0
+    END DO
+
+    DO c = 1, CurrentModel % NumberOfComponents
+      Params => CurrentModel % Components(c) % Values
+      IF (.NOT. ASSOCIATED(Params)) CYCLE
+      IF (ListGetString(Params, 'Coil Type', Found) /= 'massive') CYCLE
+      Bodies => ListGetIntegerArray(Params, 'Body', Found)
+      IF (.NOT. Found) Bodies => ListGetIntegerArray(Params, 'Master Bodies', Found)
+      IF (.NOT. Found) Bodies => Null()
+      BCs => Null()
+      IF (.NOT. ASSOCIATED(Bodies)) BCs => ListGetIntegerArray(Params, 'Master BCs', Found)
+
+      Mark = 0._dp
+      IF (ASSOCIATED(BCs)) THEN
+        DO t = Mesh % NumberOfBulkElements + 1, Mesh % NumberOfBulkElements + Mesh % NumberOfBoundaryElements
+          Element => Mesh % Elements(t)
+          IF (ALL(BCs /= GetBCId(Element))) CYCLE
+          n = Element % TYPE % NumberOfNodes
+          Mark(Element % NodeIndexes(1:n)) = 1._dp
+        END DO
+        IF (ParEnv % PEs > 1 .AND. .NOT. Mesh % SingleMesh) CALL SpreadNodeMarks(Mesh, Mark)
+      END IF
+
+      DO t = Mesh % NumberOfBulkElements + 1, Mesh % NumberOfBulkElements + Mesh % NumberOfBoundaryElements
+        Element => Mesh % Elements(t)
+        IF (Element % TYPE % DIMENSION /= 2) CYCLE
+        b = GetBCId(Element)
+        IF (b <= 0) CYCLE
+        IF (WKind(b) < 0) CYCLE
+        n = Element % TYPE % NumberOfNodes
+        Own = .FALSE.
+        IF (ASSOCIATED(Bodies)) THEN
+          Own = ParentIn(Element % BoundaryInfo % Left) .OR. ParentIn(Element % BoundaryInfo % Right)
+        ELSE IF (ASSOCIATED(BCs)) THEN
+          Own = COUNT(Mark(Element % NodeIndexes(1:n)) > 0._dp) >= 2
+        END IF
+        IF (Own) Hits(c, b) = Hits(c, b) + 1
+      END DO
+      IF (ParEnv % PEs > 1) THEN
+        DO b = 1, CurrentModel % NumberOfBCs
+          Hits(c, b) = ParallelReduction(Hits(c, b))
+        END DO
+      END IF
+    END DO
+
+  CONTAINS
+
+    FUNCTION ParentIn(Parent) RESULT(In)
+      TYPE(Element_t), POINTER :: Parent
+      LOGICAL :: In
+      In = .FALSE.
+      IF (ASSOCIATED(Parent)) In = ANY(Bodies == Parent % BodyId)
+    END FUNCTION ParentIn
+!------------------------------------------------------------------------------
+  END SUBROUTINE MatchTerminalFaces
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Terminal faces that share nodes cannot have separate potentials or currents.
+!------------------------------------------------------------------------------
+  SUBROUTINE CheckTerminalOverlap()
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Component_t), POINTER :: Comp
+    INTEGER, ALLOCATABLE :: Owner(:)
+    INTEGER :: p, c
+
+    ALLOCATE(Owner(CurrentModel % CircuitModel % ASolver % Matrix % NumberOfRows / 2))
+    Owner = 0
+    DO p = 1, CurrentModel % CircuitModel % n_Circuits
+      DO c = 1, CurrentModel % CircuitModel % Circuits(p) % n_comp
+        Comp => CurrentModel % CircuitModel % Circuits(p) % Components(c)
+        IF (.NOT. ALLOCATED(Comp % PlusDofs)) CYCLE
+        CALL Claim(Comp % PlusDofs)
+        CALL Claim(Comp % MinusDofs)
+      END DO
+    END DO
+
+  CONTAINS
+
+    SUBROUTINE Claim(Dofs)
+      INTEGER :: Dofs(:), l
+      DO l = 1, SIZE(Dofs)
+        IF (Owner(Dofs(l)) /= 0) CALL Fatal('CheckTerminalOverlap', &
+            'Component '//I2S(Comp % ComponentId)//': a terminal face shares nodes with a terminal of component '// &
+            I2S(Owner(Dofs(l)))//', leave a gap between terminals.')
+      END DO
+      DO l = 1, SIZE(Dofs)
+        Owner(Dofs(l)) = Comp % ComponentId
+      END DO
+    END SUBROUTINE Claim
+!------------------------------------------------------------------------------
+  END SUBROUTINE CheckTerminalOverlap
 !------------------------------------------------------------------------------
 
 !------------------------------------------------------------------------------
@@ -7511,6 +8162,7 @@ END MODULE CircuitsMod
 MODULE CircMatInitMod
 
   USE CircuitsMod
+  USE CircuitUtils, ONLY: ComponentTerminalCoupled, GetTerminalTies
   IMPLICIT NONE
 
 CONTAINS
@@ -7892,6 +8544,11 @@ CONTAINS
           END SELECT
         END IF
 
+        IF (TerminalCoupledComp(Comp)) THEN
+          CALL CountAndCreateTerminals(Comp, Rows, Cnts)
+          CYCLE
+        END IF
+
 !        temp = SUM(Cnts)
 !print *, "Active elements", ParEnv % Mype, ":", GetNOFActive()
         ! The component's own element lists, walked backwards, so the structure
@@ -7995,6 +8652,11 @@ CONTAINS
           END SELECT
         END IF
 
+        IF (TerminalCoupledComp(Comp)) THEN
+          CALL CountAndCreateTerminals(Comp, Rows, Cnts, Cols)
+          CYCLE
+        END IF
+
 !        temp = SUM(Cnts)
 !print *, "Active elements ", ParEnv % Mype, ":", GetNOFActive()
         ! As in CountComponentEquations, and it has to match it exactly.
@@ -8015,6 +8677,107 @@ CONTAINS
     END DO
 !------------------------------------------------------------------------------
    END SUBROUTINE CreateComponentEquations
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+   FUNCTION TerminalCoupledComp(Comp) RESULT(Coupled)
+!------------------------------------------------------------------------------
+    TYPE(Component_t), POINTER :: Comp
+    LOGICAL :: Coupled
+    Coupled = .FALSE.
+    IF (Comp % CoilType /= 'massive') RETURN
+    Coupled = ComponentTerminalCoupled(CurrentModel % Components(Comp % ComponentId) % Values)
+!------------------------------------------------------------------------------
+   END FUNCTION TerminalCoupledComp
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Pattern of a terminal-coupled component. Every terminal dof meets the circuit
+!> potential it is tied to; the row that takes the current into a terminal meets
+!> every dof that the field matrix couples to the terminal, and for the dofs of a
+!> terminal the circuit potential.
+!------------------------------------------------------------------------------
+   SUBROUTINE CountAndCreateTerminals(Comp, Rows, Cnts, Cols)
+!------------------------------------------------------------------------------
+    TYPE(Component_t), POINTER :: Comp
+    INTEGER :: Rows(:), Cnts(:)
+    INTEGER, OPTIONAL :: Cols(:)
+    INTEGER :: nm
+
+    nm = CurrentModel % CircuitModel % ASolver % Matrix % NumberOfRows
+    CALL Potential(Comp % PlusDofs, Comp % PlusVar)
+    CALL Potential(Comp % MinusDofs, Comp % MinusVar)
+    CALL Current(Comp % PlusDofs, Comp % vvar)
+    IF (ASSOCIATED(Comp % MinusKcl)) CALL Current([Comp % PlusDofs, Comp % MinusDofs], Comp % MinusKcl)
+
+  CONTAINS
+
+    SUBROUTINE Potential(Dofs, Pot)
+      INTEGER :: Dofs(:), l
+      TYPE(CircuitVariable_t), POINTER :: Pot
+      IF (.NOT. ASSOCIATED(Pot)) RETURN
+      DO l = 1, SIZE(Dofs)
+        CALL Reserve(2*Dofs(l)-1, Pot % ValueId + nm)
+      END DO
+    END SUBROUTINE Potential
+
+    SUBROUTINE Current(Dofs, Kcl)
+      INTEGER :: Dofs(:)
+      TYPE(CircuitVariable_t), POINTER :: Kcl
+      TYPE(Matrix_t), POINTER :: A
+      LOGICAL, ALLOCATABLE :: Done(:)
+      INTEGER, ALLOCATABLE :: Tie(:)
+      REAL(KIND=dp), ALLOCATABLE :: Factor(:)
+      TYPE(Component_t), POINTER :: Other
+      INTEGER :: l, k, s, p, c
+
+      A => CurrentModel % CircuitModel % ASolver % Matrix
+      ALLOCATE(Done(A % NumberOfRows + CurrentModel % CircuitModel % Circuit_tot_n))
+      ALLOCATE(Tie(A % NumberOfRows / 2), Factor(A % NumberOfRows / 2))
+      CALL GetTerminalTies(CurrentModel % CircuitModel, Tie, Factor)
+      Done = .FALSE.
+      ! Every partition reserves the potentials of all terminals, also those it has no dofs
+      ! of: the circuit preconditioner gathers them at the owner of the row.
+      DO p = 1, CurrentModel % CircuitModel % n_Circuits
+        DO c = 1, CurrentModel % CircuitModel % Circuits(p) % n_comp
+          Other => CurrentModel % CircuitModel % Circuits(p) % Components(c)
+          IF (ASSOCIATED(Other % PlusVar)) CALL Once(Done, Kcl % ValueId + nm, Other % PlusVar % ValueId + nm)
+          IF (ASSOCIATED(Other % MinusVar)) CALL Once(Done, Kcl % ValueId + nm, Other % MinusVar % ValueId + nm)
+        END DO
+      END DO
+      DO l = 1, SIZE(Dofs)
+        DO k = A % Rows(2*Dofs(l)-1), A % Rows(2*Dofs(l))-1
+          IF (MOD(A % Cols(k), 2) == 0) CYCLE
+          s = (A % Cols(k) + 1) / 2
+          IF (Tie(s) < 0) CYCLE
+          IF (Tie(s) > 0) THEN
+            s = Tie(s) + nm
+          ELSE
+            s = 2*s - 1
+          END IF
+          CALL Once(Done, Kcl % ValueId + nm, s)
+        END DO
+      END DO
+    END SUBROUTINE Current
+
+    SUBROUTINE Once(Done, Row, Col)
+      LOGICAL :: Done(:)
+      INTEGER :: Row, Col
+      IF (Done(Col)) RETURN
+      Done(Col) = .TRUE.
+      CALL Reserve(Row, Col)
+    END SUBROUTINE Once
+
+    SUBROUTINE Reserve(Row, Col)
+      INTEGER :: Row, Col
+      IF (PRESENT(Cols)) THEN
+        CALL CreateMatElement(Rows, Cols, Cnts, Row, Col, .TRUE.)
+      ELSE
+        CALL CountMatElement(Rows, Cnts, Row, 1, .TRUE.)
+      END IF
+    END SUBROUTINE Reserve
+!------------------------------------------------------------------------------
+   END SUBROUTINE CountAndCreateTerminals
 !------------------------------------------------------------------------------
 
 !------------------------------------------------------------------------------

@@ -746,6 +746,8 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
    REAL(KIND=dp) :: ItoJCoeff=0, CircuitCurrent=0, CircEqVoltageFactor=0
    TYPE(ValueList_t), POINTER :: CompParams
    LOGICAL :: ConstraintActive   ! DEV-1491: component solves the nodal potential too
+   LOGICAL :: TerminalCoupled = .FALSE.
+   LOGICAL :: ComponentBC
    REAL(KIND=dp) :: DetF, F(3,3), G(3,3), GT(3,3)
    REAL(KIND=dp), ALLOCATABLE :: EBasis(:,:), CurlEBasis(:,:)
 
@@ -765,7 +767,8 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
    TYPE(VariableHandle_t), SAVE :: FLCur_h
    INTEGER, POINTER, SAVE :: SetPerm(:) => NULL()
    LOGICAL :: LayerBC, CircuitDrivenBC
-   ! The loss of every winding with an impedance boundary, and its share of this partition
+   ! The loss of every winding that is terminal-coupled or has an impedance boundary, and its
+   ! share of this partition
    REAL(KIND=dp), ALLOCATABLE :: WindingLoss(:)
    INTEGER, ALLOCATABLE :: WindingLossSeen(:)
    INTEGER :: LossComp
@@ -870,7 +873,6 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
    IF(ASSOCIATED(LagrangeVar) ) THEN
      CALL Info(Caller,'Using Lagrange multiplier: '//TRIM(LagrangeVar % Name),Level=20)
    END IF
-
    ALLOCATE( WindingLoss(Model % NumberOfComponents), WindingLossSeen(Model % NumberOfComponents) )
 
    ! If we have topology optimization then multiply the "nu" with the parameter.
@@ -1298,6 +1300,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
      RotM = 0._dp
      CircEqVoltageFactor = 1._dp
      ConstraintActive = .FALSE.
+     TerminalCoupled = .FALSE.
      IF (ASSOCIATED(CompParams)) THEN
        CoilType = GetString(CompParams, 'Coil Type', Found)
        IF (Found) CoilBody = .TRUE.
@@ -1311,6 +1314,9 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
        ! Joule loss) once they are solved for. Limitation: gated on the keyword,
        ! so output for existing (unset) cases is unchanged.
        ConstraintActive = GetLogical(CompParams, 'Activate Constraint', Found)
+       ! A terminal-coupled coil has its whole potential in the nodal field.
+       TerminalCoupled = ComponentTerminalCoupled(CompParams)
+       IF (TerminalCoupled) ConstraintActive = .TRUE.
      END IF
 
      !------------------------------------------------------------------------------
@@ -1324,6 +1330,11 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
          CurrentCoordinateSystem() == CylindricSymmetric )
 
      IF (CoilBody) THEN
+       ! The coil's circuit voltage is in the multipliers (a stranded coil reads its current only
+       ! where it conducts).
+       IF (.NOT. ASSOCIATED(LagrangeVar) .AND. .NOT. TerminalCoupled .AND. CoilType /= 'stranded') CALL Fatal(Caller, &
+           'The coil of component '//I2S(GetComponentId(Element))//' needs "Export Lagrange Multiplier = True" '// &
+           'in the solver of the vector potential')
 
        CoilUseWvec = GetLogical(CompParams, 'Coil Use W Vector', Found)
        IF (.NOT. Found) CoilUseWvec = .FALSE.
@@ -1881,6 +1892,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
            END IF
 
          CASE ('massive')
+           IF (.NOT. TerminalCoupled) THEN
            localV(1) = localV(1) + LagrangeVar % Values(VvarId) * CircEqVoltageFactor
            localV(2) = localV(2) + LagrangeVar % Values(VvarId+1) * CircEqVoltageFactor
            SELECT CASE(dim)
@@ -1891,6 +1903,10 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
              E(1,:) = E(1,:)-localV(1) * MATMUL(Wbase(1:np), dBasisdx(1:np,:))
              E(2,:) = E(2,:)-localV(2) * MATMUL(Wbase(1:np), dBasisdx(1:np,:))
            END SELECT
+           ELSE IF (ASSOCIATED(LagrangeVar)) THEN
+             localV(1) = LagrangeVar % Values(VvarId) * CircEqVoltageFactor
+             localV(2) = LagrangeVar % Values(VvarId+1) * CircEqVoltageFactor
+           END IF
 
          CASE ('flat wire')
            k = FlatWireCellIndex(FwStack, FwAcross, SUM(alpha(1:np)*Basis(1:np)), SUM(beta(1:np)*Basis(1:np)))
@@ -2638,7 +2654,10 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
          Power = Power + Coeff
          IF ( vDOFs == 2 .AND. CoilType == 'massive' ) THEN
            LossComp = GetComponentId(Element)
-           IF (LossComp > 0) WindingLoss(LossComp) = WindingLoss(LossComp) + Coeff
+           IF (LossComp > 0) THEN
+             WindingLoss(LossComp) = WindingLoss(LossComp) + Coeff
+             IF (TerminalCoupled) WindingLossSeen(LossComp) = 1
+           END IF
          END IF
          IF ( Transient .AND. CoilType == 'foil sheet' ) THEN
            SheetPower = SheetPower + Coeff
@@ -2995,7 +3014,9 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
        localV = 0.0_dp
 
        ComponentId=GetInteger( BC, 'Component', CircuitDrivenBC)
-       ! Only the massive coil in 3D gives its boundary V grad W.
+       ! Only the massive coil in 3D gives its boundary V grad W, or has the whole potential in the
+       ! nodal field if it is terminal-coupled.
+       ComponentBC = .FALSE.
        IF (CircuitDrivenBC) CircuitDrivenBC = ComponentId >= 1 .AND. ComponentId <= Model % NumberOfComponents
        ! The component of this boundary condition: the mesh face may carry the tag of another
        ! boundary on the same nodes.
@@ -3004,6 +3025,8 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
          ! A winding of another field solver has its voltage in that solver's multipliers.
          CircuitDrivenBC = ListGetString(CompParams, 'Coil Type', Found) == 'massive' .AND. &
              InCircuitOf(pSolver, ComponentId)
+         ComponentBC = CircuitDrivenBC
+         IF (ComponentTerminalCoupled(CompParams)) CircuitDrivenBC = .FALSE.
        END IF
        IF (CircuitDrivenBC) THEN
          VvarId = GetInteger (CompParams, 'Circuit Voltage Variable Id', Found)
@@ -3082,7 +3105,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
              (SUM(E(1,:)**2) + SUM(E(2,:)**2)) * s
 
          SurfPower = SurfPower + Coeff
-         IF (dim == 3 .AND. CircuitDrivenBC) THEN
+         IF (ComponentBC) THEN
            WindingLoss(ComponentId) = WindingLoss(ComponentId) + Coeff
            WindingLossSeen(ComponentId) = 1
          END IF
@@ -3469,6 +3492,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
        WindingLossSeen(j) = ParallelReduction(WindingLossSeen(j), 2)
      END IF
      IF (WindingLossSeen(j) == 0) CYCLE
+     IF (.NOT. InCircuitOf(pSolver, j)) CYCLE
      Rac = 0.0_dp
      IF (ASSOCIATED(LagrangeVar)) THEN
        IF (WindingCurrent2(j) > 1.0e-24_dp * MaxWindingCurrent2()) &
@@ -3477,7 +3501,9 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
      WRITE(Message,'(A,I0,A,2ES15.6)') 'Loss and AC resistance of component ', j, ': ', WindingLoss(j), Rac
      CALL Info( Caller, Message, Level=5 )
      CALL ListAddConstReal(Model % Simulation, 'res: p_ac_component('//I2S(j)//')', WindingLoss(j))
-     CALL ListAddConstReal(Model % Simulation, 'res: r_ac_component('//I2S(j)//')', Rac)
+     ! Without the multipliers the current is not known here.
+     IF (ASSOCIATED(LagrangeVar)) &
+         CALL ListAddConstReal(Model % Simulation, 'res: r_ac_component('//I2S(j)//')', Rac)
    END DO
 
    IF( LayerBC ) THEN
