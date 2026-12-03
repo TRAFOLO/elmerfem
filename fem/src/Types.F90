@@ -1176,6 +1176,10 @@ MODULE Types
     ! transient run it used to decide on uninitialized memory, and when that
     ! happened to be a valid index it read the real current as the imaginary one.
     LOGICAL :: isIvar = .FALSE., isVvar = .FALSE.
+    ! The current balance row of this variable has a small conductance Shunt from ShuntNode to
+    ! ground (terminal coupling, a circuit without a path to ground).
+    TYPE(CircuitVariable_t), POINTER :: ShuntNode => NULL()
+    REAL(KIND=dp) :: Shunt = 0._dp
     INTEGER :: BodyId = 0, valueId = 0, ImValueId = 0, dofs = 0, pdofs = 0, &
          Owner = 0, ComponentId = 0
     TYPE(Component_t), POINTER :: Component => NULL()
@@ -1224,6 +1228,12 @@ MODULE Types
     CHARACTER(:), ALLOCATABLE :: CoilType, ComponentType
     TYPE(CircuitVariable_t), POINTER :: ivar=>NULL(), vvar=>NULL()
     LOGICAL :: UseCoilResistance = .FALSE.
+    ! Terminal coupling: nodal potential dofs of the plus and minus terminal
+    ! faces, the circuit potentials they are tied to (null: ground), and the
+    ! current balance row of the minus node with its coefficient of the coil current
+    INTEGER, ALLOCATABLE :: PlusDofs(:), MinusDofs(:)
+    TYPE(CircuitVariable_t), POINTER :: PlusVar=>NULL(), MinusVar=>NULL(), MinusKcl=>NULL()
+    REAL(KIND=dp) :: MinusKclCoeff = 0._dp
   END TYPE Component_t
 
 !-------------------Circuit stuff----------------------------------------------

@@ -1,0 +1,13 @@
+include(test_macros)
+execute_process(COMMAND ${ELMERGRID_BIN} 1 2 coax)
+execute_process(COMMAND ${ELMERGRID_BIN} 2 2 coax -clone 2 1 1 -clonesize 20 0 0 -cloneinds -out coax2)
+IF(MPIEXEC_NTASKS GREATER 1)
+  FILE(REMOVE_RECURSE coax/partitioning.${MPIEXEC_NTASKS} coax2/partitioning.${MPIEXEC_NTASKS})
+ENDIF()
+execute_process(COMMAND ${ELMERGRID_BIN} 2 2 coax -metiskway ${MPIEXEC_NTASKS} 3 -partdual -nooverwrite)
+execute_process(COMMAND ${ELMERGRID_BIN} 2 2 coax2 -metiskway ${MPIEXEC_NTASKS} 3 -partdual -nooverwrite)
+FOREACH(case coax series auto floating pinned iterative nullpivot)
+  FILE(WRITE ELMERSOLVER_STARTINFO "${case}.sif
+")
+  RUN_ELMER_TEST()
+ENDFOREACH()

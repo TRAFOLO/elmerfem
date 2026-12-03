@@ -256,6 +256,7 @@ SUBROUTINE WhitneyAVHarmonicSolver( Model,Solver,dt,Transient )
   TYPE(Matrix_t), POINTER :: A
   TYPE(ListMatrix_t), POINTER :: BasicCycles(:)
   TYPE(ValueList_t), POINTER :: CompParams
+  TYPE(CircuitModel_t), POINTER :: Ckt
 
   CHARACTER(LEN=MAX_NAME_LEN):: CoilCurrentName
   TYPE(Variable_t), POINTER :: CoilCurrentVar
@@ -417,6 +418,8 @@ SUBROUTINE WhitneyAVHarmonicSolver( Model,Solver,dt,Transient )
   END DO
   IF ( EdgeBasis ) CALL ListRemove( SolverParams, 'Linear System Refactorize' )
 
+  CALL CheckShunts()
+
   CALL CalculateLumped(Model % NumberOfBodyForces)
 
   CALL DefaultFinish()
@@ -514,6 +517,7 @@ CONTAINS
            END SELECT
          END IF
          ConstraintActive = GetLogical( CompParams, 'Activate Constraint', Found)
+         IF (ComponentTerminalCoupled(CompParams)) ConstraintActive = .TRUE.
 !        IF(.NOT.Found .AND. CoilType /= 'stranded') ConstraintActive = .TRUE.
        END IF
 
@@ -690,6 +694,10 @@ CONTAINS
          IF (ANY(ABS(SkinCond(1:n)) > AEPS)) THEN
            MuParameter = GetConstReal( BC, 'Layer Relative Permeability', Found)
            ComponentId=GetInteger( BC, 'Component', CircuitDrivenBC)
+           IF (CircuitDrivenBC) THEN
+             IF (ComponentTerminalCoupled(Model % Components(ComponentId) % Values)) &
+                 CircuitDrivenBC = .FALSE.
+           END IF
            IF (.NOT. Found) MuParameter = 1.0_dp ! if not found default to "air" property
            CALL LocalMatrixSkinBC(MASS,STIFF,FORCE,SkinCond,MuParameter,Element,CircuitDrivenBC,n,nd)
          ELSE
@@ -808,6 +816,8 @@ BLOCK
       A % Dvalues = 0._dp
     END IF
 
+    CALL StampTerminalCouplings(A)
+
     Active = GetNOFBoundaryElements()
     DO t = 1, Active
       Element => GetBoundaryElement(t)
@@ -829,6 +839,7 @@ BLOCK
 
       CoilType = GetString(CompParams, 'Coil Type', Found)
       IF(CoilType/='massive' .AND. CoilType/='foil winding' .AND. CoilType/='flat wire') CYCLE
+      IF(ComponentTerminalCoupled(CompParams)) CYCLE
 
       ConstraintActive = GetLogical(CompParams,'Activate Constraint',Found )
       IF( .NOT. ConstraintActive ) CYCLE
@@ -916,6 +927,7 @@ BLOCK
 END BLOCK
 
     CALL DefaultDirichletBCs()
+    CALL CheckTerminalConstraints(A)
 
     !
     ! Dirichlet BCs in terms of magnetic flux density B:
@@ -950,6 +962,320 @@ END BLOCK
     Converged = Solver % Variable % NonlinConverged==1
 !------------------------------------------------------------------------------
   END FUNCTION DoSolve
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Couples the terminal faces of massive coils to the circuit ('Terminal
+!> Coupling', see InitTerminalCouplings). The rows of the assembled matrix of the
+!> dofs of a terminal, summed, are the current that enters the field there, so
+!> every term is in it: conduction, displacement current and impedance BC. The
+!> current into plus goes to the coil voltage row (current into plus = i_component).
+!> The sum of the currents into plus and minus, the displacement current that leaves
+!> the coil elsewhere, goes to the current balance of the minus node, whose
+!> -i_component is right without it. The potential at the dofs themselves becomes
+!> that of the circuit node, in place of their own rows.
+!------------------------------------------------------------------------------
+  SUBROUTINE StampTerminalCouplings(A)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Matrix_t), POINTER :: A
+!------------------------------------------------------------------------------
+    TYPE(Matrix_t), POINTER :: CM
+    TYPE(Component_t), POINTER :: Comp
+    INTEGER :: p, c, Pass
+!------------------------------------------------------------------------------
+    IF (.NOT. TerminalsHere()) RETURN
+    CM => Ckt % CircuitMatrix
+
+    IF (EigenSystem) CALL Fatal('StampTerminalCouplings', &
+        '"Terminal Coupling" is not supported in an eigenvalue analysis')
+    IF (ListGetLogicalAnyBC(Model, 'Nitsche Projector')) CALL Fatal('StampTerminalCouplings', &
+        '"Terminal Coupling" is not supported with a Nitsche projector, which replaces the circuit matrix')
+    CM % Values = CM % BulkValues
+    CM % RHS = CM % BulkRHS
+
+    DO p = 1, Ckt % n_Circuits
+      DO c = 1, Ckt % Circuits(p) % n_comp
+        CALL AddShunt(A, CM, Ckt % Circuits(p) % Components(c))
+      END DO
+    END DO
+
+    ! All currents are read before any row is changed.
+    DO Pass = 1, 2
+      DO p = 1, Ckt % n_Circuits
+        DO c = 1, Ckt % Circuits(p) % n_comp
+          Comp => Ckt % Circuits(p) % Components(c)
+          IF (.NOT. ALLOCATED(Comp % PlusDofs)) CYCLE
+          IF (Pass == 1) THEN
+            CALL AddTerminalCurrent(A, CM, Comp % PlusDofs, Comp % vvar, 1._dp)
+            IF (ASSOCIATED(Comp % MinusKcl)) THEN
+              CALL AddTerminalCurrent(A, CM, Comp % PlusDofs, Comp % MinusKcl, -Comp % MinusKclCoeff)
+              CALL AddTerminalCurrent(A, CM, Comp % MinusDofs, Comp % MinusKcl, -Comp % MinusKclCoeff)
+            END IF
+          ELSE
+            IF (ASSOCIATED(Comp % PlusVar, Comp % vvar)) THEN
+              CALL TieTerminalPotential(A, CM, Comp % PlusDofs, Comp % PlusVar, Comp % VoltageFactor)
+            ELSE
+              CALL TieTerminalPotential(A, CM, Comp % PlusDofs, Comp % PlusVar, 1._dp)
+            END IF
+            CALL TieTerminalPotential(A, CM, Comp % MinusDofs, Comp % MinusVar, 1._dp)
+          END IF
+        END DO
+      END DO
+    END DO
+
+!------------------------------------------------------------------------------
+  END SUBROUTINE StampTerminalCouplings
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> The conductance to ground of a circuit without a path to ground, small against
+!> the rows of the terminals and large against their rounding errors.
+!------------------------------------------------------------------------------
+  SUBROUTINE AddShunt(A, CM, Comp)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Matrix_t), POINTER :: A, CM
+    TYPE(Component_t) :: Comp
+    REAL(KIND=dp), PARAMETER :: RelativeShunt = 1.0e-11_dp
+    TYPE(CircuitVariable_t), POINTER :: Kcl
+    REAL(KIND=dp) :: s
+    INTEGER :: l
+
+    Kcl => Comp % MinusKcl
+    IF (.NOT. ASSOCIATED(Kcl)) RETURN
+    IF (.NOT. ASSOCIATED(Kcl % ShuntNode)) RETURN
+    s = 0._dp
+    DO l = 1, SIZE(Comp % MinusDofs)
+      s = MAX(s, ABS(StoredEntry(A, 2*Comp % MinusDofs(l)-1, 2*Comp % MinusDofs(l)-1)), &
+          ABS(StoredEntry(A, 2*Comp % MinusDofs(l)-1, 2*Comp % MinusDofs(l))))
+    END DO
+    s = ParallelReduction(s, 2)
+    Kcl % Shunt = RelativeShunt * s
+    IF (Kcl % Owner == ParEnv % MyPE .OR. ParEnv % PEs <= 1) CALL AddToCmplxMatrixElement(CM, &
+        Kcl % ValueId + A % NumberOfRows, Kcl % ShuntNode % ValueId + A % NumberOfRows, &
+        -Comp % MinusKclCoeff * Kcl % Shunt, 0._dp)
+!------------------------------------------------------------------------------
+  END SUBROUTINE AddShunt
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> A given current that enters a circuit without a path to ground can only leave it
+!> through the shunt: the model has no such solution. The potential of the shunt is
+!> then far above every coil voltage, otherwise at most of their size.
+!------------------------------------------------------------------------------
+  SUBROUTINE CheckShunts()
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    REAL(KIND=dp), PARAMETER :: MaxPotentialRatio = 1.0e3_dp
+    TYPE(Variable_t), POINTER :: LVar
+    TYPE(CircuitVariable_t), POINTER :: Cvar
+    REAL(KIND=dp) :: Largest, Own, Potential
+    INTEGER :: p, i
+
+    IF (.NOT. TerminalsHere()) RETURN
+    LVar => VariableGet(Mesh % Variables, LagrangeMultiplierName(Solver), ThisOnly=.TRUE.)
+    Largest = 0._dp
+    DO p = 1, Ckt % n_Circuits
+      DO i = 1, Ckt % Circuits(p) % n
+        Cvar => Ckt % Circuits(p) % CircuitVariables(i)
+        IF (Cvar % isVvar) Largest = MAX(Largest, CircuitMagnitude(Cvar, LVar))
+      END DO
+    END DO
+    DO p = 1, Ckt % n_Circuits
+      Potential = 0._dp
+      Own = 0._dp
+      DO i = 1, Ckt % Circuits(p) % n
+        Cvar => Ckt % Circuits(p) % CircuitVariables(i)
+        IF (Cvar % isVvar) Own = MAX(Own, CircuitMagnitude(Cvar, LVar))
+        IF (ASSOCIATED(Cvar % ShuntNode)) Potential = MAX(Potential, CircuitMagnitude(Cvar % ShuntNode, LVar))
+      END DO
+      IF (Potential > MAX(MaxPotentialRatio * Own, Largest / MaxPotentialRatio)) CALL Fatal('CheckShunts', &
+          'Circuit '//I2S(p)//': a given current flows into a part of the circuit that has no path to '// &
+          'ground, and the model has no displacement current')
+    END DO
+!------------------------------------------------------------------------------
+  END SUBROUTINE CheckShunts
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Magnitude of a circuit variable, from the partition that owns it.
+!------------------------------------------------------------------------------
+  FUNCTION CircuitMagnitude(Cvar, LVar) RESULT(Mag)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(CircuitVariable_t) :: Cvar
+    TYPE(Variable_t), POINTER :: LVar
+    REAL(KIND=dp) :: Mag
+
+    Mag = 0._dp
+    IF (.NOT. ASSOCIATED(LVar)) RETURN
+    IF (Cvar % Owner == ParEnv % MyPE .OR. ParEnv % PEs <= 1) &
+        Mag = ABS(CMPLX(LVar % Values(Cvar % ValueId), LVar % Values(Cvar % ImValueId), KIND=dp))
+    Mag = ParallelReduction(Mag, 2)
+!------------------------------------------------------------------------------
+  END FUNCTION CircuitMagnitude
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Adds Coeff times the current into the field at the dofs to the row of Kcl. The
+!> potentials of terminal dofs enter as the circuit potentials they are tied to, so
+!> that the circuit block of the preconditioner sees its own potentials.
+!------------------------------------------------------------------------------
+  SUBROUTINE AddTerminalCurrent(A, CM, Dofs, Kcl, Coeff)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Matrix_t), POINTER :: A, CM
+    INTEGER :: Dofs(:)
+    TYPE(CircuitVariable_t), POINTER :: Kcl
+    REAL(KIND=dp) :: Coeff
+    INTEGER :: l, k, r, s, Row, Col
+    INTEGER, ALLOCATABLE :: Tie(:)
+    REAL(KIND=dp), ALLOCATABLE :: Factor(:)
+    REAL(KIND=dp) :: f
+
+    ALLOCATE(Tie(A % NumberOfRows / 2), Factor(A % NumberOfRows / 2))
+    CALL GetTerminalTies(Ckt, Tie, Factor)
+    Row = Kcl % ValueId + A % NumberOfRows
+    DO l = 1, SIZE(Dofs)
+      r = 2*Dofs(l) - 1
+      DO k = A % Rows(r), A % Rows(r+1)-1
+        IF (MOD(A % Cols(k), 2) == 0) CYCLE
+        s = (A % Cols(k) + 1) / 2
+        IF (Tie(s) < 0) CYCLE
+        Col = A % Cols(k)
+        f = Coeff
+        IF (Tie(s) > 0) THEN
+          Col = Tie(s) + A % NumberOfRows
+          f = Coeff * Factor(s)
+        END IF
+        CALL AddToCmplxMatrixElement(CM, Row, Col, f * A % Values(k), -f * StoredEntry(A, r, A % Cols(k) + 1))
+      END DO
+      CM % RHS(Row) = CM % RHS(Row) + Coeff * A % RHS(r)
+      CM % RHS(Row+1) = CM % RHS(Row+1) + Coeff * A % RHS(r+1)
+    END DO
+!------------------------------------------------------------------------------
+  END SUBROUTINE AddTerminalCurrent
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> V = Factor * potential of the circuit variable Pot at the dofs, 0 V if it is null.
+!------------------------------------------------------------------------------
+  SUBROUTINE TieTerminalPotential(A, CM, Dofs, Pot, Factor)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Matrix_t), POINTER :: A, CM
+    INTEGER :: Dofs(:)
+    TYPE(CircuitVariable_t), POINTER :: Pot
+    REAL(KIND=dp) :: Factor
+    INTEGER :: l, r
+    REAL(KIND=dp) :: d
+
+    DO l = 1, SIZE(Dofs)
+      r = 2*Dofs(l) - 1
+      IF (ANY(CM % BulkValues(CM % Rows(r):CM % Rows(r+2)-1) /= 0._dp)) CALL Fatal('TieTerminalPotential', &
+          'A circuit terminal shares nodes with a coil that drives the potential there')
+      IF (.NOT. ASSOCIATED(Pot)) THEN
+        A % ConstrainedDOF(r:r+1) = .TRUE.
+        A % DValues(r:r+1) = 0._dp
+        CYCLE
+      END IF
+      ! The scale of the replaced row, for the row scaling and the preconditioner.
+      d = ABS(StoredEntry(A, r, r)) + ABS(StoredEntry(A, r, r+1))
+      IF (d <= 0._dp) d = 1._dp
+      A % Values(A % Rows(r):A % Rows(r+2)-1) = 0._dp
+      CALL SetMatrixElement(A, r, r, d)
+      CALL SetMatrixElement(A, r+1, r+1, d)
+      A % RHS(r:r+1) = 0._dp
+      CALL AddToCmplxMatrixElement(CM, r, Pot % ValueId + A % NumberOfRows, -d * Factor, 0._dp)
+    END DO
+!------------------------------------------------------------------------------
+  END SUBROUTINE TieTerminalPotential
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+  FUNCTION StoredEntry(A, Row, Col) RESULT(v)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Matrix_t), POINTER :: A
+    INTEGER :: Row, Col
+    REAL(KIND=dp) :: v
+    INTEGER :: k
+
+    v = 0._dp
+    DO k = A % Rows(Row), A % Rows(Row+1)-1
+      IF (A % Cols(k) /= Col) CYCLE
+      v = A % Values(k)
+      RETURN
+    END DO
+!------------------------------------------------------------------------------
+  END FUNCTION StoredEntry
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Is this the solver the circuits belong to, and does it have coupled terminals?
+!------------------------------------------------------------------------------
+  FUNCTION TerminalsHere() RESULT(Here)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    LOGICAL :: Here
+    TYPE(Solver_t), POINTER :: Host
+
+    Here = .FALSE.
+    Host => Model % Solvers(Solver % SolverId)
+    Ckt => GetCircuitModelOfASolver(Host)
+    IF (.NOT. ASSOCIATED(Ckt)) RETURN
+    IF (.NOT. ASSOCIATED(Ckt % CircuitMatrix)) RETURN
+    Here = ASSOCIATED(Ckt % CircuitMatrix % BulkValues)
+!------------------------------------------------------------------------------
+  END FUNCTION TerminalsHere
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> Does a boundary condition set the potential of a tied terminal, or of a grounded
+!> one to another value than 0?
+!------------------------------------------------------------------------------
+  FUNCTION PotentialGiven(A, Dofs, Tied) RESULT(Given)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Matrix_t), POINTER :: A
+    INTEGER :: Dofs(:)
+    LOGICAL :: Tied, Given
+
+    IF (Tied) THEN
+      Given = ANY(A % ConstrainedDOF(2*Dofs-1)) .OR. ANY(A % ConstrainedDOF(2*Dofs))
+    ELSE
+      Given = ANY(A % DValues(2*Dofs-1) /= 0._dp) .OR. ANY(A % DValues(2*Dofs) /= 0._dp)
+    END IF
+!------------------------------------------------------------------------------
+  END FUNCTION PotentialGiven
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> A potential given by a boundary condition on a circuit terminal would be used in
+!> place of the potential of its circuit node.
+!------------------------------------------------------------------------------
+  SUBROUTINE CheckTerminalConstraints(A)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Matrix_t), POINTER :: A
+    TYPE(Component_t), POINTER :: Comp
+    LOGICAL :: Given
+    INTEGER :: p, c
+
+    IF (.NOT. TerminalsHere()) RETURN
+    DO p = 1, Ckt % n_Circuits
+      DO c = 1, Ckt % Circuits(p) % n_comp
+        Comp => Ckt % Circuits(p) % Components(c)
+        IF (.NOT. ALLOCATED(Comp % PlusDofs)) CYCLE
+        Given = PotentialGiven(A, Comp % PlusDofs, ASSOCIATED(Comp % PlusVar)) .OR. &
+            PotentialGiven(A, Comp % MinusDofs, ASSOCIATED(Comp % MinusVar))
+        IF (Given) CALL Fatal('CheckTerminalConstraints', 'Component '//I2S(Comp % ComponentId)// &
+            ': a boundary condition sets the potential on a circuit terminal')
+      END DO
+    END DO
+!------------------------------------------------------------------------------
+  END SUBROUTINE CheckTerminalConstraints
 !------------------------------------------------------------------------------
 
 !------------------------------------------------------------------------------

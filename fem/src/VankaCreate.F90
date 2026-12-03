@@ -1039,15 +1039,15 @@
            k = A % Cols(j) - nm
            IF(k <= 0)  EXIT
            IF(k >  n) CYCLE
-           ! Rows owned by another partition are not part of the local block.
+           ! A circuit variable of another partition is in no local block
            IF(Perm((k-1) / 2 + 1) == 0) CYCLE
            jj = 2*(Perm((k-1) / 2 + 1) - 1)
            c = CMPLX( TotValues(j), -TotValues(j+1), KIND=dp )
 
            IF(ABS(c)>AEPS) THEN
              CALL AddToMatrixElement( tm, ii+1, jj+1,  TotValues(j))
-             CALL AddToMatrixElement( tm, ii+1, jj+2, -TotValues(j+1))
-             CALL AddToMatrixElement( tm, ii+2, jj+1,  TotValues(j+1))
+             CALL AddToMatrixElement( tm, ii+1, jj+2,  TotValues(j+1))
+             CALL AddToMatrixElement( tm, ii+2, jj+1, -TotValues(j+1))
              CALL AddToMatrixElement( tm, ii+2, jj+2,  TotValues(j))
            END IF
          END DO
@@ -1075,6 +1075,7 @@
            ! Rows owned by another partition are not part of the local block.
            IF(Perm(k) == 0) CYCLE
            jj = Perm(k)
+           IF(jj == 0) CYCLE
            CALL AddToMatrixElement(tm, ii, jj,  TotValues(j))
          END DO
        END DO
