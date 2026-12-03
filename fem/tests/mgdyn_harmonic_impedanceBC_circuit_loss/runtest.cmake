@@ -1,0 +1,11 @@
+include(test_macros)
+execute_process(COMMAND ${ELMERGRID_BIN} 1 2 coax)
+IF(MPIEXEC_NTASKS GREATER 1)
+  FILE(REMOVE_RECURSE coax/partitioning.${MPIEXEC_NTASKS})
+ENDIF()
+execute_process(COMMAND ${ELMERGRID_BIN} 2 2 coax -metiskway ${MPIEXEC_NTASKS} 3 -partdual -nooverwrite)
+FOREACH(case loss factor)
+  FILE(WRITE ELMERSOLVER_STARTINFO "${case}.sif
+")
+  RUN_ELMER_TEST()
+ENDFOREACH()

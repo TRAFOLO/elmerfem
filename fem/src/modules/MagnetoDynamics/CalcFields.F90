@@ -765,6 +765,13 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
    TYPE(VariableHandle_t), SAVE :: FLCur_h
    INTEGER, POINTER, SAVE :: SetPerm(:) => NULL()
    LOGICAL :: LayerBC, CircuitDrivenBC
+   ! The loss of every winding with an impedance boundary, and its share of this partition
+   REAL(KIND=dp), ALLOCATABLE :: WindingLoss(:)
+   INTEGER, ALLOCATABLE :: WindingLossSeen(:)
+   INTEGER :: LossComp
+   TYPE(Variable_t), POINTER :: WpotVar
+   TYPE(Element_t), POINTER :: BElement
+   REAL(KIND=dp) :: ShareWeight, Rac
    REAL(KIND=dp) :: SurfPower, corr
    INTEGER :: jh_k, ComponentId
    REAL, ALLOCATABLE :: SurfWeight(:)
@@ -863,6 +870,8 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
    IF(ASSOCIATED(LagrangeVar) ) THEN
      CALL Info(Caller,'Using Lagrange multiplier: '//TRIM(LagrangeVar % Name),Level=20)
    END IF
+
+   ALLOCATE( WindingLoss(Model % NumberOfComponents), WindingLossSeen(Model % NumberOfComponents) )
 
    ! If we have topology optimization then multiply the "nu" with the parameter.
    str = ListGetString( pSolver % Values,'Matrix Multiplier Name',TopoOptNu )
@@ -1152,6 +1161,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
    Magnetization = 0._dp
 
    Power = 0._dp; Energy = 0._dp; HomogPower = 0._dp; HomogPowerSeen = 0
+   WindingLoss = 0._dp; WindingLossSeen = 0
    LamStackPower = 0._dp; LamStackPowerSeen = 0; LamSheetPower = 0._dp; LamSheetEnergy = 0._dp
    SheetPower = 0._dp; SheetPowerSeen = 0
    ! Foil sheet layout of the element at hand; read per element in the coil
@@ -2626,6 +2636,10 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
          END IF
 
          Power = Power + Coeff
+         IF ( vDOFs == 2 .AND. CoilType == 'massive' ) THEN
+           LossComp = GetComponentId(Element)
+           IF (LossComp > 0) WindingLoss(LossComp) = WindingLoss(LossComp) + Coeff
+         END IF
          IF ( Transient .AND. CoilType == 'foil sheet' ) THEN
            SheetPower = SheetPower + Coeff
            SheetPowerSeen = 1
@@ -2919,10 +2933,20 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
    !----------------------------------------------------------------------------------------
    IF ( LayerBC ) THEN
      SurfPower = 0.0_dp
+     CALL GetWPotentialVar(WpotVar, Quiet=.TRUE.)
      DO i=1,GetNOFBoundaryElements()
        Element => GetBoundaryElement(i)
+       BElement => Element
        BC => GetBC()
        IF (.NOT. ASSOCIATED(BC)) CYCLE
+
+       ! A face between two partitions is on both, with half of it each, as in the assembly
+       ! (DefaultUpdateEquations).
+       ShareWeight = 1.0_dp
+       IF( ParEnv % PEs > 1 .AND. ASSOCIATED(BElement % BoundaryInfo) ) THEN
+         ShareWeight = PartitionShare( BElement )
+         IF( ShareWeight <= 0.0_dp ) CYCLE
+       END IF
 
        IF( dim == 3 ) THEN
          SELECT CASE(GetElementFamily())
@@ -2971,10 +2995,32 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
        localV = 0.0_dp
 
        ComponentId=GetInteger( BC, 'Component', CircuitDrivenBC)
+       ! Only the massive coil in 3D gives its boundary V grad W.
+       IF (CircuitDrivenBC) CircuitDrivenBC = ComponentId >= 1 .AND. ComponentId <= Model % NumberOfComponents
+       ! The component of this boundary condition: the mesh face may carry the tag of another
+       ! boundary on the same nodes.
+       IF (CircuitDrivenBC) CompParams => Model % Components(ComponentId) % Values
+       IF (CircuitDrivenBC .AND. dim == 3) THEN
+         ! A winding of another field solver has its voltage in that solver's multipliers.
+         CircuitDrivenBC = ListGetString(CompParams, 'Coil Type', Found) == 'massive' .AND. &
+             InCircuitOf(pSolver, ComponentId)
+       END IF
        IF (CircuitDrivenBC) THEN
-         CompParams => GetComponentParams( Element )
          VvarId = GetInteger (CompParams, 'Circuit Voltage Variable Id', Found)
          IF (.NOT. Found) CALL Fatal (Caller, 'Circuit Voltage Variable Id not found!')
+         IF (.NOT. ASSOCIATED(LagrangeVar)) CALL Fatal (Caller, &
+             'A circuit driven impedance boundary needs "Export Lagrange Multiplier = True"')
+         CircEqVoltageFactor = GetConstReal(CompParams, 'Circuit Equation Voltage Factor', Found)
+         IF (.NOT. Found) CircEqVoltageFactor = 1._dp
+         Wbase = 0.0_dp
+         ! W on this element: the mesh face may order its nodes unlike the boundary element.
+         IF (dim == 3) CALL GetCoilWBase(Element, n, CompParams, Wbase, WpotVar)
+         ! Of a face between two partitions, the one on the side of W has it all: the other
+         ! does not know W.
+         IF (ShareWeight < 1.0_dp) ShareWeight = WSideShare( BElement )
+         IF (ShareWeight <= 0.0_dp) CYCLE
+         localV(1) = LagrangeVar % Values(VvarId) * CircEqVoltageFactor
+         localV(2) = LagrangeVar % Values(VvarId+1) * CircEqVoltageFactor
        END IF
 
        DO j=1,IP % n
@@ -3020,13 +3066,11 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
            ! we assume 3D massive coil here
            E(1,:) = Omega * MATMUL(SOL(2,np+1:nd), WBasis(1:nd-np,:))
            E(2,:) = -Omega * MATMUL(SOL(1,np+1:nd), WBasis(1:nd-np,:))
-           localV(1) = localV(1) + LagrangeVar % Values(VvarId) * CircEqVoltageFactor
-           localV(2) = localV(2) + LagrangeVar % Values(VvarId+1) * CircEqVoltageFactor
            E(1,:) = E(1,:)-localV(1) * MATMUL(Wbase(1:np), dBasisdx(1:np,:))
            E(2,:) = E(2,:)-localV(2) * MATMUL(Wbase(1:np), dBasisdx(1:np,:))
          END IF
 
-         s = IP % s(j) * detJ
+         s = IP % s(j) * detJ * ShareWeight
          IF( CSymmetry ) THEN
            xcoord = SUM( Basis(1:n) * Nodes % x(1:n) )
            s = s * xcoord
@@ -3038,6 +3082,10 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
              (SUM(E(1,:)**2) + SUM(E(2,:)**2)) * s
 
          SurfPower = SurfPower + Coeff
+         IF (dim == 3 .AND. CircuitDrivenBC) THEN
+           WindingLoss(ComponentId) = WindingLoss(ComponentId) + Coeff
+           WindingLossSeen(ComponentId) = 1
+         END IF
 
          ! Currently we only consider the effect of boundary to Joule heating
          IF ( ASSOCIATED(JH) .OR. ASSOCIATED(NJH) ) THEN
@@ -3062,13 +3110,8 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
 
        IF (NodalFields .AND. jh_k>0) THEN
          l = jh_k
-         IF(dim==2) THEN
-           CALL UpdateGlobalForce( GForce(:,l), &
-               Force(1:eq_n,l), eq_n, 1, Solver % Variable % Perm(Element % NodeIndexes), UElement=Element)
-         ELSE
-           CALL UpdateGlobalForce( GForce(:,l), &
-               Force(1:eq_n,l), eq_n, 1, Solver % Variable % Perm(Indexes(1:eq_n)), UElement=Element)
-         END IF
+         CALL UpdateGlobalForce( GForce(:,l), &
+             Force(1:n,l), n, 1, Solver % Variable % Perm(Element % NodeIndexes(1:n)), UElement=Element)
        END IF
      END DO
    END IF
@@ -3417,6 +3460,25 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
        CALL Info( Caller, Message, Level=5 )
      END IF
    END IF
+
+   ! The loss of every winding with an impedance boundary and its AC resistance, the loss over the
+   ! mean square current; 0 for a winding without a current of its own.
+   DO j=1,Model % NumberOfComponents
+     IF (Parallel) THEN
+       WindingLoss(j) = ParallelReduction(WindingLoss(j)) / NoSlices
+       WindingLossSeen(j) = ParallelReduction(WindingLossSeen(j), 2)
+     END IF
+     IF (WindingLossSeen(j) == 0) CYCLE
+     Rac = 0.0_dp
+     IF (ASSOCIATED(LagrangeVar)) THEN
+       IF (WindingCurrent2(j) > 1.0e-24_dp * MaxWindingCurrent2()) &
+           Rac = WindingLoss(j) / (HarmPowerCoeff * WindingCurrent2(j))
+     END IF
+     WRITE(Message,'(A,I0,A,2ES15.6)') 'Loss and AC resistance of component ', j, ': ', WindingLoss(j), Rac
+     CALL Info( Caller, Message, Level=5 )
+     CALL ListAddConstReal(Model % Simulation, 'res: p_ac_component('//I2S(j)//')', WindingLoss(j))
+     CALL ListAddConstReal(Model % Simulation, 'res: r_ac_component('//I2S(j)//')', Rac)
+   END DO
 
    IF( LayerBC ) THEN
      WRITE(Message,*) 'Surface current power (the Joule effect): ', SurfPower
@@ -4024,6 +4086,132 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
   END IF
 
 CONTAINS
+
+!-------------------------------------------------------------------
+!> The share of a boundary element that this partition adds, the same as in
+!> DefaultUpdateEquations: half of a face whose other parent is in another
+!> partition, nothing of a face without a parent of its own.
+!-------------------------------------------------------------------
+  FUNCTION PartitionShare(BElement) RESULT(Share)
+!-------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Element_t), POINTER :: BElement
+    REAL(KIND=dp) :: Share
+    TYPE(Element_t), POINTER :: P1, P2
+
+    Share = 1.0_dp
+    P1 => BElement % BoundaryInfo % Left
+    P2 => BElement % BoundaryInfo % Right
+    IF (ASSOCIATED(P1) .AND. ASSOCIATED(P2)) THEN
+      IF (P1 % PartIndex /= ParEnv % MyPE .AND. P2 % PartIndex /= ParEnv % MyPE) THEN
+        Share = 0.0_dp
+      ELSE IF (P1 % PartIndex /= ParEnv % MyPE .OR. P2 % PartIndex /= ParEnv % MyPE) THEN
+        Share = 0.5_dp
+      END IF
+    ELSE IF (ASSOCIATED(P1)) THEN
+      IF (P1 % PartIndex /= ParEnv % MyPE) Share = 0.0_dp
+    ELSE IF (ASSOCIATED(P2)) THEN
+      IF (P2 % PartIndex /= ParEnv % MyPE) Share = 0.0_dp
+    END IF
+!-------------------------------------------------------------------
+  END FUNCTION PartitionShare
+!-------------------------------------------------------------------
+
+!-------------------------------------------------------------------
+!> Squared current of a component of the circuits, 0 without one.
+!-------------------------------------------------------------------
+  FUNCTION WindingCurrent2(CompId) RESULT(I2)
+!-------------------------------------------------------------------
+    IMPLICIT NONE
+    INTEGER :: CompId, id
+    REAL(KIND=dp) :: I2
+
+    I2 = 0.0_dp
+    id = ListGetInteger(Model % Components(CompId) % Values, 'Circuit Current Variable Id', Found)
+    ! Another circuit solver numbers its own currents.
+    IF (.NOT. Found .OR. id < 1 .OR. id+1 > SIZE(LagrangeVar % Values)) RETURN
+    I2 = SUM(LagrangeVar % Values(id:id+1)**2)
+!-------------------------------------------------------------------
+  END FUNCTION WindingCurrent2
+!-------------------------------------------------------------------
+
+!-------------------------------------------------------------------
+!> The largest of them.
+!-------------------------------------------------------------------
+  FUNCTION MaxWindingCurrent2() RESULT(I2)
+!-------------------------------------------------------------------
+    IMPLICIT NONE
+    INTEGER :: c
+    REAL(KIND=dp) :: I2
+
+    I2 = 0.0_dp
+    DO c = 1, Model % NumberOfComponents
+      IF (.NOT. ASSOCIATED(Model % Components(c) % Values)) CYCLE
+      ! Windings only, not lumped resistors.
+      IF (.NOT. ListCheckPresent(Model % Components(c) % Values, 'Coil Type')) CYCLE
+      IF (InCircuitOf(pSolver, c)) I2 = MAX(I2, WindingCurrent2(c))
+    END DO
+!-------------------------------------------------------------------
+  END FUNCTION MaxWindingCurrent2
+!-------------------------------------------------------------------
+
+!-------------------------------------------------------------------
+!> The share of a face between two partitions when only one of its two parents
+!> is in the domain of the W potential: that partition has the face.
+!-------------------------------------------------------------------
+  FUNCTION WSideShare(BElement) RESULT(Share)
+!-------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Element_t), POINTER :: BElement
+    REAL(KIND=dp) :: Share
+    TYPE(Element_t), POINTER :: P1, P2
+    CHARACTER(:), ALLOCATABLE :: Eq
+    LOGICAL :: In1, In2
+
+    Share = 0.5_dp
+    IF (.NOT. ASSOCIATED(WpotVar)) RETURN
+    IF (.NOT. ASSOCIATED(WpotVar % Solver)) RETURN
+    Eq = ListGetString(WpotVar % Solver % Values, 'Equation', Found)
+    IF (.NOT. Found) RETURN
+    P1 => BElement % BoundaryInfo % Left
+    P2 => BElement % BoundaryInfo % Right
+    In1 = CheckElementEquation(Model, P1, Eq)
+    In2 = CheckElementEquation(Model, P2, Eq)
+    IF (In1 .EQV. In2) RETURN
+    IF (In2) P1 => P2
+    Share = MERGE(1.0_dp, 0.0_dp, P1 % PartIndex == ParEnv % MyPE)
+!-------------------------------------------------------------------
+  END FUNCTION WSideShare
+!-------------------------------------------------------------------
+
+!-------------------------------------------------------------------
+!> Is the component in a circuit of the given field solver?
+!-------------------------------------------------------------------
+  FUNCTION InCircuitOf(ASolver, CompId) RESULT(In)
+!-------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Solver_t), POINTER :: ASolver
+    INTEGER :: CompId
+    LOGICAL :: In
+    TYPE(CircuitModel_t), POINTER :: Ckt
+    INTEGER :: m, p, c
+
+    In = .FALSE.
+    IF (.NOT. ASSOCIATED(ASolver) .OR. .NOT. ASSOCIATED(Model % CircuitModels)) RETURN
+    DO m = 1, SIZE(Model % CircuitModels)
+      Ckt => Model % CircuitModels(m)
+      IF (Ckt % SolverId == 0 .OR. .NOT. ASSOCIATED(Ckt % ASolver)) CYCLE
+      IF (Ckt % ASolver % SolverId /= ASolver % SolverId) CYCLE
+      IF (.NOT. ASSOCIATED(Ckt % Circuits)) CYCLE
+      DO p = 1, Ckt % n_Circuits
+        DO c = 1, Ckt % Circuits(p) % n_comp
+          IF (Ckt % Circuits(p) % Components(c) % ComponentId == CompId) In = .TRUE.
+        END DO
+      END DO
+    END DO
+!-------------------------------------------------------------------
+  END FUNCTION InCircuitOf
+!-------------------------------------------------------------------
 
 !-------------------------------------------------------------------
 !> The Foster ladder of local direction HomogDir(k) of the element at hand and
