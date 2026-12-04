@@ -180,11 +180,15 @@ D="$GATES/g7_lua"; mkdir -p "$D"
 cp -r "$SRC/fem/tests/heateq/Mesh" "$D/"
 cp "$VAL/htc_smoke.sif" "$D/"
 WINPATH="$(cygpath -w "$D/htc_smoke.sif" 2>/dev/null || echo "$D/htc_smoke.sif")"
-( cd "$D" && ElmerSolver.exe "$WINPATH" > abs.log 2>&1 )
-LUAERR=$(grep -rl "Caught LUA error" "$GATES" 2>/dev/null | wc -l)
+( cd "$D" && ElmerSolver.exe "$WINPATH" > abs.log 2>&1 ); ABS_RC=$?
+# A Lua error stops the solver ("FATAL Lua error", exit 1); older sources went on after
+# "Caught LUA error". Both count, and the backslash-path run itself has to finish.
+LUAERR=$(grep -rlE "FATAL Lua error|Caught LUA error" "$GATES" 2>/dev/null | wc -l)
 READSIF_WARN=$(grep -rl "WARNING: readsif" "$GATES" 2>/dev/null | wc -l)
-if [ "$LUAERR" = "0" ] && [ "$READSIF_WARN" = "0" ]; then RESULT[7-lua-clean]=PASS; else RESULT[7-lua-clean]=FAIL; fi
-echo "[7-lua-clean] ${RESULT[7-lua-clean]} (LUA errors: $LUAERR, readsif warnings: $READSIF_WARN)"
+if [ "$ABS_RC" = "0" ] && grep -q "ALL DONE" "$D/abs.log" 2>/dev/null \
+   && [ "$LUAERR" = "0" ] && [ "$READSIF_WARN" = "0" ]; then
+  RESULT[7-lua-clean]=PASS; else RESULT[7-lua-clean]=FAIL; fi
+echo "[7-lua-clean] ${RESULT[7-lua-clean]} (exit code: $ABS_RC, LUA errors: $LUAERR, readsif warnings: $READSIF_WARN)"
 
 # ---------- gate 8: StatElecSolveVec thin-layer BC responds to permittivity ----------
 # Regression gate for the Eps0 fix (fork f16dc1896). Before the fix the layer Robin
