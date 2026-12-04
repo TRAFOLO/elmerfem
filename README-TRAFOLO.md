@@ -697,7 +697,7 @@ gate in the summary is `PASS`.
 | `mumps` | `mumps410/build_mumps410.sh` | Builds the public-domain MUMPS 4.10.0 (METIS orderings, no PORD) into `MUMPS410_INSTALL` |
 | `build` | `build_msys2.sh` + `ninja` | Configures with the distributed flag set (UMFPACK on, MUMPS 4.10.0 linked statically, MS-MPI, OpenBLAS, Lua, OpenMP off), builds |
 | `deploy` | `deploy_msys2.sh` | `ninja install` + copies the UCRT64 runtime DLL closure into `bin\` |
-| `prune` | `prune_install.sh` | Keeps the 22 solver modules the TRAFOLO apps use (TRAFOLO Magnetics and TRAFOLO Thermal share the bundle), drops dev tools, headers and import libs |
+| `prune` | `prune_install.sh` | Keeps the 24 solver modules the TRAFOLO apps use (TRAFOLO Magnetics and TRAFOLO Thermal share the bundle), drops dev tools, headers and import libs |
 | `audit` | `license_audit.sh` | Fails on any GPL-incompatible or unlisted DLL in the import closure, and on an Elmer binary that imports `libgomp-1.dll`; writes `licenses\` and `SOURCE.txt` |
 | `gates` | `run_gates.sh` | Runs the validation cases against the pruned install (inputs in `trafolo_bundle/validation/`); all must pass |
 | `package` | `package_bundle.sh` | Refuses an unpruned or unaudited install, zips it |

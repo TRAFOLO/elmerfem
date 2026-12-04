@@ -1,5 +1,5 @@
 #!/bin/bash
-# Phase 3 -- prune the install tree to what TRAFOLO uses (22-module whitelist: TRAFOLO Magnetics and
+# Phase 3 -- prune the install tree to what TRAFOLO uses (24-module whitelist: TRAFOLO Magnetics and
 # TRAFOLO Thermal share this one bundle).
 set -e
 INSTALL="${ELMER_INSTALL:-$(cd "$(dirname "$0")" && pwd)/../elmer-install-win}"
