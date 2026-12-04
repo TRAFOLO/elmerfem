@@ -719,7 +719,7 @@ Validation gates (`run_gates.sh`, against the pruned install):
 | 4a/4b | 2D harmonic circuits: UMFPACK direct serial + iterative 4-rank with UMFPACK-backed Circuit preconditioner |
 | 5 | ProcessFields attached to gate 1 must not crash (module/core ABI check) |
 | 6 | htc_udf smoke (`trafolo_bundle/validation/htc_smoke.sif`): h in [1.5, 15] W/m²K on a 0.1 m vertical plate |
-| 7 | No `Caught LUA error` / readsif warnings in any log, incl. an absolute backslash-path run |
+| 7 | No Lua error (`FATAL Lua error`) or readsif warning in any log so far; the absolute backslash-path run exits with 0 and reaches `ALL DONE` |
 | 8 | StatElecSolveVec thin-layer BC responds to permittivity (Eps0 fix regression) |
 | 9 | Nonlinear lumped circuit elements: `circuits2D_transient_nonlinear_resistor` + `_picard` |
 | 10 | MUMPS 4.10.0 with the TRAFOLO A-V block on `circuits_harmonic_massive`, serial + 4-rank, against the iterative run |
