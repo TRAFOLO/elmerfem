@@ -136,7 +136,9 @@ if [ -n "${MUMPS_PREFIX:-}" ]; then
     case "$libs" in *"$MW/lib/lib$l.a"*) ;; *) echo "ERROR: configure did not pick lib$l.a from $MW"; exit 1;; esac
   done
   case "$libs" in *"$PW/lib/libmetis.a"*) ;; *) echo "ERROR: configure did not pick the static METIS"; exit 1;; esac
-  grep -q "Mumps include dir: $MW/include" configure.log || { echo "ERROR: configure did not pick the MUMPS headers of $MW"; exit 1; }
+  # The list goes on with the METIS include directory, which is the toolchain's own: the pinned headers come first.
+  incs=$(sed -n 's/^.*Mumps include: *//p' configure.log | head -1)
+  [ "${incs%%;*}" = "$MW/include" ] || { echo "ERROR: configure did not put the MUMPS headers of $MW first"; exit 1; }
   grep -q "Checking if ParMetis library is needed by Mumps -- no" configure.log || {
     echo "ERROR: MUMPS would need ParMETIS"; exit 1; }
 fi
