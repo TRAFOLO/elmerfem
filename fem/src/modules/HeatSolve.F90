@@ -1633,7 +1633,8 @@ CONTAINS
     REAL(KIND=dp), POINTER  :: CondAtIpVec(:), CpAtIpVec(:), &
         SourceAtIpVec(:), RhoAtIpVec(:),VeloAtIpVec(:,:),ConvVelo_i(:), &
         TemperatureAtIpVec(:), RefTempAtIpVec(:), HeatExpAtIpVec(:), &
-        PressAtIpVec(:), PrevPressAtIpVec(:), MeshVeloAtIpVec(:,:)
+        PressAtIpVec(:), PrevPressAtIpVec(:), MeshVeloAtIpVec(:,:), &
+        PerfRateAtIpVec(:), PerfDensAtIpVec(:), PerfCpAtIpVec(:), PerfRefTempAtIpVec(:)
     ! These two are work arrays that this routine allocates itself. As locals
     ! without SAVE they used to be pointers, and nothing released them on return:
     ! a leak of (1+3)*ngp reals per element per assembly. Allocatables are freed
@@ -2127,11 +2128,9 @@ CONTAINS
       ! to the standard Galerkin convection term above, and the matching
       ! streamline-weighted mass term below. This is the same Franca et al. tau
       ! legacy HeatSolve's "Stabilize" uses (DiffuseConvectiveAnisotropic.F90),
-      ! less its C0 (reaction/perfusion, not supported in this Vec path) and
-      ! second-derivative-of-basis diffusion residual pieces -- both are zero
-      ! on the plain linear no-bubble element. Same simplification
-      ! IncompressibleNSVec's own equal-order stabilization makes for its dropped
-      ! viscous residual.
+      ! with the reaction residual and its matching load added below. The test
+      ! weight remains purely streamline: the legacy reaction contribution to
+      ! that weight and the diffusion residual are not included here.
       IF( Stabilize .AND. HaveCond ) THEN
         hK = Element % hK
         mK = Element % StabilizationMK
@@ -2185,6 +2184,27 @@ CONTAINS
         IF( Stabilize .AND. HaveCond .AND. ( ConvConst .OR. ConvComp ) ) THEN
           TmpVec2(1:ngp) = TauVec(1:ngp) * DetJVec(1:ngp)
           CALL LinearForms_UdotF(ngp, nd, StreamVec, TmpVec2, TmpVec, FORCE)
+        END IF
+      END IF
+    END IF
+
+    ! reaction term: STIFF=STIFF+(C0*u,v), FORCE=FORCE+(C0*T_ref,v)
+    ! Skip the vector fetch and its storage when no body force has perfusion.
+    IF( .NOT. PerfRate_h % NotPresentAnywhere ) THEN
+      PerfRateAtIpVec => ListGetElementRealVec( PerfRate_h, ngp, Basis, Element, Found )
+      IF( Found ) THEN
+        PerfDensAtIpVec => ListGetElementRealVec( PerfDens_h, ngp, Basis, Element )
+        PerfCpAtIpVec => ListGetElementRealVec( PerfCp_h, ngp, Basis, Element )
+        PerfRefTempAtIpVec => ListGetElementRealVec( PerfRefTemp_h, ngp, Basis, Element )
+        ! Missing companion keywords default to zero, as in the legacy solver.
+        ! TmpVec no longer carries the heat capacity after mass/source assembly.
+        TmpVec(1:ngp) = PerfRateAtIpVec(1:ngp) * PerfDensAtIpVec(1:ngp) * PerfCpAtIpVec(1:ngp)
+        CALL LinearForms_UdotU(ngp, nd, dim, Basis, DetJVec, STIFF, TmpVec )
+        CALL LinearForms_UdotF(ngp, nd, Basis, DetJVec, PerfRefTempAtIpVec, FORCE, TmpVec )
+        IF( Stabilize .AND. HaveCond .AND. ( ConvConst .OR. ConvComp ) ) THEN
+          TmpVec2(1:ngp) = TauVec(1:ngp) * DetJVec(1:ngp)
+          CALL LinearForms_UdotV(ngp, nd, dim, StreamVec, Basis, TmpVec2, STIFF, TmpVec )
+          CALL LinearForms_UdotF(ngp, nd, StreamVec, TmpVec2, PerfRefTempAtIpVec, FORCE, TmpVec )
         END IF
       END IF
     END IF
@@ -2957,10 +2977,16 @@ CONTAINS
         PerfCoeff = PerfRateAtIp * PerfDensAtIp * PerfCpAtIp
         DO p=1,nd
           DO q=1,nd
-            STIFF(p,q) = STIFF(p,q) + Weight * PerfCoeff
+            STIFF(p,q) = STIFF(p,q) + Weight * PerfCoeff * Basis(p) * Basis(q)
           END DO
         END DO
         FORCE(1:nd) = FORCE(1:nd) + Weight * PerfCoeff * PerfRefTempAtIp * Basis(1:nd)
+        IF( Stabilize .AND. ( ConvConst .OR. ConvComp ) ) THEN
+          DO p=1,nd
+            STIFF(p,1:nd) = STIFF(p,1:nd) + Weight * Tau * PerfCoeff * StreamVec(p) * Basis(1:nd)
+          END DO
+          FORCE(1:nd) = FORCE(1:nd) + Weight * Tau * PerfCoeff * PerfRefTempAtIp * StreamVec(1:nd)
+        END IF
       END IF
 
       ! Time derivative term

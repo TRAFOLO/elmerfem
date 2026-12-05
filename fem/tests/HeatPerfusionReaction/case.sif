@@ -1,0 +1,65 @@
+! Fluid at rest; Vector Assembly is left at its default.
+! Closed unit cube with natural adiabatic walls and volumetric source q = 12.
+! At uniform steady state, grad(T) = 0 and C0*(T-T_ref) = q.
+! C0 = rate*density*heat capacity = 0.5*3*4 = 6; T_ref = 298.15.
+! Thus T = 298.15 + 12/6 = 300.15 K, exactly, independently of the mesh.
+! Both the solution RMS norm and the minimum must equal this analytic value.
+Header
+  CHECK KEYWORDS Warn
+  Mesh DB "." "box"
+End
+Simulation
+  Coordinate System = Cartesian 3D
+  Simulation Type = Steady State
+  Steady State Max Iterations = 1
+  Max Output Level = 5
+End
+Body 1
+  Equation = 1
+  Material = 1
+  Body Force = 1
+  Initial Condition = 1
+End
+Equation 1
+  Active Solvers(1) = 1
+End
+Material 1
+  Density = 1
+  Heat Capacity = 1
+  Heat Conductivity = 0.05
+End
+Body Force 1
+  Volumetric Heat Source = 12
+  Perfusion Rate = 0.5
+  Perfusion Density = 3
+  Perfusion Heat Capacity = 4
+  Perfusion Reference Temperature = 298.15
+End
+Initial Condition 1
+  Temperature = 298.15
+End
+Solver 1
+  Equation = Heat Equation
+  Procedure = "HeatSolve" "HeatSolver"
+  Variable = Temperature
+  Linear System Solver = Iterative
+  Linear System Iterative Method = BiCGStab
+  Linear System Preconditioning = ILU1
+  Linear System Max Iterations = 500
+  Linear System Convergence Tolerance = 1e-12
+  Linear System Abort Not Converged = True
+End
+Solver 2
+  Equation = SaveScalars
+  Procedure = "SaveData" "SaveScalars"
+  Exec Solver = After Simulation
+  Filename = temperature.dat
+  Variable 1 = Temperature
+  Operator 1 = min
+  Parallel Reduce = Logical True
+End
+Solver 1 :: Reference Norm = Real 300.15
+Solver 1 :: Reference Norm Tolerance = Real 1e-10
+Solver 2 :: Show Norm Index = 1
+Solver 2 :: Reference Norm = Real 300.15
+Solver 2 :: Reference Norm Tolerance = Real 1e-10
