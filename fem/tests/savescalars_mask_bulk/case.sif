@@ -1,0 +1,148 @@
+! Three rectangles: [0,1], [1,3], [3,6] in x, all [0,1] in y.
+! For f = 1 + 2*x + 3*y the analytic (volume, integral, min, max) are:
+! body 1: (1, 3.5, 1, 6), body 2: (2, 13, 3, 10), body 3: (3, 34.5, 7, 16).
+! The same mask name selects body 3, body force 2 (body 1), and material 2 (body 2).
+! Body 3 has neither a body force nor a material; other flags are absent or False.
+
+Header
+  CHECK KEYWORDS Warn
+  Mesh DB "." "rectangles"
+End
+
+Simulation
+  Max Output Level = 5
+  Coordinate System = "Cartesian 2D"
+  Simulation Type = "Transient"
+  Timestep Intervals = 2
+  Timestep Sizes = 1
+  Steady State Max Iterations = 1
+  Output Intervals = 0
+End
+
+Body 1
+  Equation = 1
+  Initial Condition = 1
+  Body Force = 2
+  Material = 1
+  Selected = Logical False
+  Combined = Logical True
+End
+
+Body 2
+  Equation = 1
+  Initial Condition = 1
+  Body Force = 1
+  Material = 2
+  Combined = Logical True
+End
+
+Body 3
+  Equation = 1
+  Initial Condition = 1
+  Selected = Logical True
+  Combined = Logical False
+End
+
+Body Force 1
+  Selected = Logical False
+End
+
+Body Force 2
+  Selected = Logical True
+End
+
+Material 1
+  Selected = Logical False
+End
+
+Material 2
+  Selected = Logical True
+End
+
+Initial Condition 1
+  Sample = Variable Coordinate 1, Coordinate 2
+    Real MATC "1 + 2*tx(0) + 3*tx(1)"
+End
+
+Equation 1
+  Active Solvers(1) = 1
+End
+
+Solver 1
+  Equation = "Prescribed Field"
+  Procedure = "AllocateSolver" "AllocateSolver"
+  Variable = Sample
+  Variable Dofs = 1
+  No Matrix = Logical True
+End
+
+Solver 2
+  Equation = "Mask Checks"
+  Procedure = "SaveData" "SaveScalars"
+  Filename = scalars.dat
+  Parallel Reduce = Logical True
+  Show Norm = Logical True
+  Reference Norm = Real 1
+  Reference Norm Tolerance = Real 1.0e-12
+
+  Variable 1 = Sample
+  Operator 1 = body int
+  Mask Name 1 = selected
+  Operator 2 = body volume
+  Operator 3 = body min
+  Operator 4 = body max
+
+  Operator 5 = body force int
+  Operator 6 = body force volume
+  Operator 7 = body force min
+  Operator 8 = body force max
+
+  Operator 9 = material int
+  Operator 10 = material volume
+  Operator 11 = material min
+  Operator 12 = material max
+
+  Operator 13 = int
+  Operator 14 = volume
+  Operator 15 = min
+  Operator 16 = max
+
+  Operator 17 = body volume
+  Mask Name 17 = combined
+  Operator 18 = body volume
+  Mask Name 18 = absent
+  Operator 19 = body force volume
+  Operator 20 = material volume
+
+  Operator 21 = body int mean
+  Mask Name 21 = selected
+  Operator 22 = body force int mean
+  Operator 23 = material int mean
+
+  ! Integrals also include the boundary with only Flux Integrate set.
+  ! External edges of body 1: 2 + 5 + 2.5 = 9.5.
+  ! External edges of body 3: 30 + 39 + 14.5 = 83.5.
+  ! Boundary statistics use only the selected boundary, giving 1 and 6.
+  Operator 24 = boundary int
+  Operator 25 = boundary min
+  Operator 26 = boundary max
+
+  Reference Values(27) = Real \
+    34.5 3 7 16 3.5 1 1 6 13 2 3 10 51 6 1 16 3 0 0 0 \
+    11.5 3.5 6.5 9.5 83.5 1 6
+End
+
+Boundary Condition 1
+  Target Boundaries(1) = 1
+  Selected = Logical True
+End
+
+Boundary Condition 2
+  Target Boundaries(1) = 2
+  Selected = Logical False
+  Flux Integrate = Logical True
+End
+
+Boundary Condition 3
+  Target Boundaries(1) = 3
+End
