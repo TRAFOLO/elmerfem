@@ -119,6 +119,7 @@ END SUBROUTINE SaveScalars_init
 !------------------------------------------------------------------------------
 SUBROUTINE SaveScalars( Model,Solver,dt,TransientSimulation )
 !------------------------------------------------------------------------------
+  USE, INTRINSIC :: ISO_C_BINDING, ONLY : C_ASSOCIATED
   USE DefUtils
   USE Interpolation
   USE ElementUtils
@@ -155,7 +156,7 @@ SUBROUTINE SaveScalars( Model,Solver,dt,TransientSimulation )
 
   LOGICAL, ALLOCATABLE :: ValuesInteger(:)
 
-  LOGICAL, ALLOCATABLE :: ActiveBC(:)
+  LOGICAL, ALLOCATABLE :: ActiveBC(:), BCMask(:)
 
   REAL (KIND=DP) :: Minimum, Maximum, AbsMinimum, AbsMaximum, &
       Mean, Variance, MinDist, x, y, z, Vol, Intmean, intvar, &
@@ -182,6 +183,7 @@ SUBROUTINE SaveScalars( Model,Solver,dt,TransientSimulation )
       jsonpos, PassiveCoordinate
   INTEGER :: IntVal, FirstInd, LastInd, ScalarsUnit, MarkerUnit, NamesUnit, RunInd, PrevRunInd=-1
   LOGICAL, ALLOCATABLE :: NodeMask(:)
+  LOGICAL, ALLOCATABLE, SAVE :: BodyMask(:), DynamicBodyMask(:)
   INTEGER, ALLOCATABLE :: DGIndex(:)
   REAL (KIND=DP) :: CT, RT
   LOGICAL :: SlicesReduce, TimesReduce, DoIt
@@ -429,7 +431,7 @@ SUBROUTINE SaveScalars( Model,Solver,dt,TransientSimulation )
   ALLOCATE( BoundaryFluxes(n), BoundaryAreas(n), BoundaryHits(n), STAT=istat )
   IF( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error 2')
 
-  ALLOCATE( ActiveBC( Model % NumberOfBCs ), STAT=istat )
+  ALLOCATE( ActiveBC( Model % NumberOfBCs ), BCMask( Model % NumberOfBCs ), STAT=istat )
   IF( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error 3')
 
   ComplexEigenVectors = ListGetLogical(Params,'Complex Eigen Vectors',GotIt)
@@ -627,14 +629,7 @@ SUBROUTINE SaveScalars( Model,Solver,dt,TransientSimulation )
     IF(.NOT. GotParOper) ParOper = OperToParOperMap(Oper)
 
     IF( MaskOper ) THEN
-      GotIt = .FALSE.
-      IF( BodyOper ) THEN
-        GotIt = ListGetLogicalAnyBody( Model, MaskName )
-      ELSE IF( BodyForceOper ) THEN
-        GotIt = ListGetLogicalAnyBodyForce( Model, MaskName )
-      ELSE IF( MaterialOper ) THEN
-        GotIt = ListGetLogicalAnyMaterial( Model, MaskName )
-      END IF
+      CALL CreateBodyMask( GotIt )
       IF(.NOT. GotIt ) THEN
         CALL Warn(Caller,'Masked operators require mask: '//TRIM(MaskName))
       END IF
@@ -642,9 +637,10 @@ SUBROUTINE SaveScalars( Model,Solver,dt,TransientSimulation )
 
     ActiveBC = .FALSE.
     DO j=1,Model % NumberOfBCs
+      BCMask(j) = ListGetLogical(Model % BCs(j) % Values, MaskName, gotIt)
       ActiveBC(j) =  &
           ListGetLogical(Model % BCs(j) % Values,'Flux Integrate',gotIt) .OR. &
-          ListGetLogical(Model % BCs(j) % Values, MaskName, gotIt)
+          BCMask(j)
     END DO
 
     IF ( GotOper ) THEN
@@ -823,7 +819,6 @@ SUBROUTINE SaveScalars( Model,Solver,dt,TransientSimulation )
       CASE ('int','int mean','int square','int square mean','int rms','int abs','int abs mean',&
           'int variance','volume','potential energy','diffusive energy','convective energy')
 
-        IF( MaskOper ) CALL CreateNodeMask()
         Val = BulkIntegrals(Var, Oper, GotCoeff, CoefficientName)
         IF(GotCoeff) THEN
           SaveName = TRIM(SaveName)//' with '//TRIM(CoefficientName)
@@ -1896,13 +1891,108 @@ CONTAINS
   END SUBROUTINE AddToSaveList
 
 
+  ! Evaluate masks once per body, retaining storage across operators and calls.
+  !-------------------------------------------------------------------------
+  SUBROUTINE CreateBodyMask( FoundMask )
+
+    LOGICAL, INTENT(OUT) :: FoundMask
+    INTEGER :: body, ind, NoLists, istat
+    LOGICAL :: Found
+    LOGICAL :: Checked( MAX(Model % NumberOfBodyForces, Model % NumberOfMaterials) )
+    TYPE(Element_t), TARGET :: MaskElement
+    TYPE(ValueList_t), POINTER :: MaskList
+    TYPE(ValueListEntry_t), POINTER :: MaskEntry
+
+    IF( ALLOCATED( BodyMask ) ) THEN
+      IF( SIZE( BodyMask ) /= Model % NumberOfBodies ) DEALLOCATE( BodyMask, DynamicBodyMask )
+    END IF
+    IF(.NOT. ALLOCATED( BodyMask ) ) THEN
+      ALLOCATE( BodyMask( Model % NumberOfBodies ), DynamicBodyMask( Model % NumberOfBodies ), STAT=istat )
+      IF( istat /= 0 ) CALL Fatal(Caller,'Memory allocation error for body mask')
+    END IF
+    BodyMask = .FALSE.
+    DynamicBodyMask = .FALSE.
+    Checked = .FALSE.
+    NoLists = 0
+    IF( BodyForceOper ) NoLists = Model % NumberOfBodyForces
+    IF( MaterialOper ) NoLists = Model % NumberOfMaterials
+
+    DO body=1,Model % NumberOfBodies
+      MaskList => Model % Bodies(body) % Values
+      IF( .NOT. BodyOper ) THEN
+        IF( BodyForceOper ) THEN
+          MaskEntry => ListFind( MaskList,'Body Force', Found )
+        ELSE
+          MaskEntry => ListFind( MaskList,'Material', Found )
+        END IF
+        IF(.NOT. Found ) CYCLE
+        ! Integer procedures may depend on the current element.
+        DynamicBodyMask(body) = C_ASSOCIATED( MaskEntry % PROCEDURE )
+        IF( DynamicBodyMask(body) ) CYCLE
+
+        MaskElement % BodyId = body
+        IF( BodyForceOper ) THEN
+          ind = GetBodyForceId( MaskElement, Found )
+          IF(.NOT. Found ) CYCLE
+          MaskList => Model % BodyForces(ind) % Values
+        ELSE
+          ind = GetMaterialId( MaskElement, Found )
+          IF(.NOT. Found ) CYCLE
+          MaskList => Model % Materials(ind) % Values
+        END IF
+        Checked(ind) = .TRUE.
+      END IF
+      BodyMask(body) = ListGetLogical( MaskList, MaskName, Found )
+    END DO
+
+    FoundMask = ANY( BodyMask )
+    IF( FoundMask .OR. BodyOper ) RETURN
+
+    ! Preserve the mask-presence diagnostic also for unused lists.
+    DO ind=1,NoLists
+      IF( Checked(ind) ) CYCLE
+      IF( BodyForceOper ) THEN
+        MaskList => Model % BodyForces(ind) % Values
+      ELSE
+        MaskList => Model % Materials(ind) % Values
+      END IF
+      FoundMask = ListGetLogical( MaskList, MaskName, Found )
+      IF( FoundMask ) EXIT
+    END DO
+
+  END SUBROUTINE CreateBodyMask
+
+
+  FUNCTION ElementInMask( Element ) RESULT( InMask )
+
+    TYPE(Element_t) :: Element
+    LOGICAL :: InMask, Found
+    INTEGER :: body
+    TYPE(ValueList_t), POINTER :: MaskList
+
+    InMask = .FALSE.
+    body = Element % BodyId
+    IF( body < 1 .OR. body > Model % NumberOfBodies ) RETURN
+
+    InMask = BodyMask(body)
+    IF(.NOT. DynamicBodyMask(body) ) RETURN
+
+    IF( BodyForceOper ) THEN
+      MaskList => GetBodyForce( Element, Found )
+    ELSE
+      MaskList => GetMaterial( Element, Found )
+    END IF
+    IF( Found ) InMask = ListGetLogical( MaskList, MaskName, Found )
+
+  END FUNCTION ElementInMask
+
+
   ! Create table for masking nodes in statistical operators.
   !-------------------------------------------------------------------------
   SUBROUTINE CreateNodeMask( )
 
     INTEGER :: t
     TYPE(Element_t), POINTER :: Element
-    TYPE(ValueList_t), POINTER :: MaskList
 
     IF(.NOT. MaskOper ) RETURN
 
@@ -1919,6 +2009,7 @@ CONTAINS
 
     DO t = 1, Mesh % NumberOfBulkElements
       Element => Mesh % Elements(t)
+      IF(.NOT. ElementInMask( Element ) ) CYCLE
       n = Element % TYPE % NumberOfNodes
 
       IF( ElementalVar ) THEN
@@ -1927,22 +2018,7 @@ CONTAINS
         NodeIndexes => Element % NodeIndexes
       END IF
 
-      ! If we are masking operators with correct (body, body force, or material) then do it here
-      IF( BodyOper ) THEN
-        MaskList => GetBodyParams( Element )
-        IF(.NOT. ASSOCIATED(MaskList)) CYCLE
-      ELSE IF( BodyForceOper ) THEN
-        MaskList => GetBodyForce( Element, GotIt )
-        IF( .NOT. GotIt ) CYCLE
-      ELSE IF( MaterialOper ) THEN
-        MaskList => GetMaterial( Element, GotIt )
-        IF(.NOT. GotIt ) CYCLE
-      ELSE
-        CALL Fatal('MaskNodes','Unknown mask strategy')
-      END IF
-      IF( ListGetLogical( MaskList, MaskName, GotIt ) ) THEN
-        NodeMask(NodeIndexes(1:n)) = .TRUE.
-      END IF
+      NodeMask(NodeIndexes(1:n)) = .TRUE.
     END DO
 
     t = COUNT( NodeMask )
@@ -2277,7 +2353,7 @@ CONTAINS
     REAL(KIND=dp) :: func, coeff, integral1, integral2, Grad(3), CoeffGrad(3)
     REAL(KIND=DP), POINTER :: Pwrk(:,:,:) => Null()
     LOGICAL :: Stat
-    TYPE(ValueList_t), POINTER :: MaskList, Material
+    TYPE(ValueList_t), POINTER :: Material
 
     INTEGER :: i,j,k,p,q,DIM,NoDofs,No
 
@@ -2303,7 +2379,6 @@ CONTAINS
 
       Element => Mesh % Elements(t)
       Model % CurrentElement => Mesh % Elements(t)
-      n = Element % TYPE % NumberOfNodes
 
       IF ( Element % TYPE % ElementCode == 101 ) CYCLE
 
@@ -2316,8 +2391,15 @@ CONTAINS
       IF(ASSOCIATED(Var % Perm)) THEN
         IF ( ANY(Var % Perm(PermIndexes) == 0 ) ) CYCLE
       END IF
+      ! Count permutation hits even if the mask rejects the element below.
+      ! These hits control the boundary fallback and the parallel reductions.
       hits = hits + 1
 
+      IF( MaskOper ) THEN
+        IF(.NOT. ElementInMask( Element ) ) CYCLE
+      END IF
+
+      n = Element % TYPE % NumberOfNodes
       NodeIndexes => Element % NodeIndexes
       CALL CopyElementNodesFromMesh( ElementNodes, Mesh, n, NodeIndexes)
 
@@ -2330,20 +2412,6 @@ CONTAINS
         CASE(3)
           ElementNodes % z(1:n) = 0.0_dp
         END SELECT
-      END IF
-
-      ! If we are masking operators with correct (body, body force, or material) then do it here
-      IF( BodyOper ) THEN
-        MaskList => GetBodyParams( Element )
-      ELSE IF( BodyForceOper ) THEN
-        MaskList => GetBodyForce( Element, GotIt )
-        IF( .NOT. GotIt ) CYCLE
-      ELSE IF( MaterialOper ) THEN
-        MaskList => GetMaterial( Element, GotIt )
-        IF(.NOT. GotIt ) CYCLE
-      END IF
-      IF( MaskOper ) THEN
-        IF( .NOT. ListGetLogical( MaskList, MaskName, GotIt ) ) CYCLE
       END IF
 
       IF( GotCoeff ) Material => GetMaterial( Element, GotIt )
@@ -2680,8 +2748,7 @@ CONTAINS
 
         IF ( Model % BCs(bc) % Tag /= Element % BoundaryInfo % Constraint ) CYCLE
 
-        IF(.NOT. ListGetLogical(Model % BCs(bc) % Values,'Flux Integrate',gotIt ) .AND. &
-            .NOT. ListGetLogical(Model % BCs(bc) % Values, MaskName, gotIt ) ) CYCLE
+        IF(.NOT. ActiveBC(bc) ) CYCLE
 
         CALL CopyElementNodesFromMesh( ElementNodes, Mesh, n, NodeIndexes)
 
@@ -3045,7 +3112,7 @@ CONTAINS
       DO bc=1, Model % NumberOfBCs
 
         IF ( Model % BCs(bc) % Tag /= Element % BoundaryInfo % Constraint ) CYCLE
-        IF(.NOT. ListGetLogical(Model % BCs(bc) % Values, MaskName, gotIt ) ) CYCLE
+        IF(.NOT. BCMask(bc) ) CYCLE
 
         hits = hits + 1
 
