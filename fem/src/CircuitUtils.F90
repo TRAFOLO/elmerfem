@@ -908,11 +908,14 @@ CONTAINS
 
 !------------------------------------------------------------------------------
 ! Nodal direction potential of a coil component, normalized so that grad of it
-! has unit circulation along every current path of the coil.
+! has a circulation of size one along every current path of the coil.
 ! Open coil: the electrode potential W of WPotentialSolver. Closed coil (a full
 ! ring, no electrodes, no single valued W): the CoilSolver cut potential, which
 ! is CoilPot or CoilPotB depending on PotSelect exactly as in the CoilSolver's
-! own LocalFluxMatrix, divided by the multiplier ScalePotential applied to it.
+! own LocalFluxMatrix, negated and divided by the size of the multiplier
+! ScalePotential applied to it. Positive component current then follows the
+! gradient of the scaled cut potential, whatever the sign of the multiplier;
+! the size of the circulation is as before.
 !------------------------------------------------------------------------------
   SUBROUTINE GetCoilWBase(Element, nn, CompParams, Wbase, Wpot)
 !------------------------------------------------------------------------------
@@ -989,11 +992,23 @@ CONTAINS
     Circ = ListGetConstReal( CompParams,'Coil Circulation', Found )
     IF( Found ) Mult = Mult * Circ
 
+    ! Why: positive current runs along -grad W, while the CoilSolver's current
+    ! (what a closed stranded coil with 'Coil Use W Vector' follows) runs along
+    ! +grad of the scaled potential. Before: W = potential / signed multiplier,
+    ! the unscaled potential, so with a positive multiplier every closed coil
+    ! that takes its direction from W (massive, foil winding, foil sheet, flat
+    ! wire) ran against such a stranded coil.
+    ! Limits: a negative current density with 'Normalize Coil Current' (given
+    ! as 'Desired Current Density', or following from a negative 'Desired Coil
+    ! Current' with 'Coil Cross Section') still reverses the CoilSolver's
+    ! current. A given 'Foil Winding Use J Vector' field is not turned with W
+    ! and must agree with the new grad W. A model that reversed 'Coil Normal'
+    ! to make up for the old sense must take that back.
     DO i=1,nn
       j = PotVar % Perm( NodeIndexes(i) )
       IF( j == 0 ) CALL Fatal(Caller,&
           'closed coil component needs the CoilSolver with Coil Closed')
-      Wbase(i) = PotVar % Values(j) / Mult
+      Wbase(i) = -PotVar % Values(j) / ABS(Mult)
     END DO
 !------------------------------------------------------------------------------
   END SUBROUTINE GetCoilWBase
