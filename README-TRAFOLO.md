@@ -149,6 +149,20 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   values, so the electrode values of one winding do not leak into the other and plain CG
   converges. Tests: `circuits_harmonic_foil_distance_touching`,
   `circuits_harmonic_foilsheet_touching*`.
+- Sense of closed coils (`Coil Closed`, `GetCoilWBase`, DEV-491). A closed coil that takes its
+  direction from the CoilSolver cut potential (massive, foil winding, foil sheet, flat wire) now
+  carries its positive current the same way as the CoilSolver's current, which a closed stranded
+  coil with `Coil Use W Vector` follows. Before, the direction potential was the unscaled cut
+  potential, so with a positive multiplier these coils ran the other way round to such a stranded
+  coil with the same `Coil Normal`. The size of the direction field and the impedance of a coil
+  alone are unchanged. With a positive multiplier the coupling to every winding or applied field
+  that did not turn changes sign; with a negative multiplier nothing changes. Limits: a negative
+  current density with `Normalize Coil Current` (given as `Desired Current Density`, or following
+  from a negative `Desired Coil Current` with `Coil Cross Section`) still reverses the
+  CoilSolver's current; a given `Foil Winding Use J Vector` field is not turned and must agree
+  with the new grad W; a model that reversed `Coil Normal` to make up for the old sense must take
+  that back. The test covers the harmonic pairing of a massive and a stranded W vector coil only.
+  Test: `circuits_harmonic_closed_series_sense`.
 - `WPotentialSolver` (`Wsolve`) grows its rotation matrix buffer to the element it saves; on a
   mesh mixing element types (tetrahedra and wedges in a coil) it wrote past the buffer left by the
   last assembled element and corrupted the heap (DEV-1545).
