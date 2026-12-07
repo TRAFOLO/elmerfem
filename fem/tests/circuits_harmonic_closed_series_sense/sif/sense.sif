@@ -143,6 +143,8 @@ Component 1  !---- ring 1: closed stranded coil along the CoilSolver's current
    Electrode Area = Real 1
    Number of Turns = Real 10
    Coil Normal(3) = Real 0 0 1
+   ! Checks the CoilSolver's current against the turns and area (Circuits_Init).
+   Coil Closed = Logical True
    Circuit Equation Voltage Factor = Real 1
 End
 Component 2  !---- ring 2: closed massive coil

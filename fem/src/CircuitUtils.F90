@@ -4126,6 +4126,16 @@ END FUNCTION isComponentName
 
           Comp % N_j = Comp % CoilThickness * Comp % nofturns / Comp % ElArea
 
+          ! Why: a closed stranded coil whose CoilSolver cuts do not cross the
+          ! loop (stale 'Coil Normal') solved without a word and gave wrong R, L.
+          ! Before: no check for stranded; the closed foil and massive coils are
+          ! checked above, before their init, as they also normalize with what
+          ! they measure. This one only checks, here as it needs N_j. Limits:
+          ! only a component that carries 'Coil Closed' itself is checked, and
+          ! only in 3D along the CoilSolver current (others: an Info line).
+          IF (ListGetLogical(CompParams, 'Coil Closed', Found)) &
+              CALL CheckClosedStrandedCurrent(Comp, CompParams)
+
           ! Stranded coil has current and voltage
           ! variables (which both have a dof):
           ! ------------------------------------
@@ -7057,6 +7067,243 @@ END FUNCTION isComponentName
     DEALLOCATE(Basis, dBasisdx, Wloc, Aloc, Bloc)
 !------------------------------------------------------------------------------
   END SUBROUTINE ComputeCoilCirculation
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+! Check, and only check, the current of a closed stranded coil (DEV-1708).
+!
+! A closed coil has no electrodes, so the direction field w of a closed stranded
+! coil is as a rule the CoilSolver's current "CoilCurrent e". The CoilSolver
+! gets it by cutting the loop with half planes around "Coil Normal" through the
+! coil center. With a wrong normal a cut no longer crosses the conductor and w
+! is no current round the loop, but the stranded assembly takes any field, so
+! the coil solved without a word with a wrong result. Before: no check for a
+! closed stranded coil. The measured cases are in README-TRAFOLO.md.
+!
+! Measure. The stranded source per ampere is J = N_j w, N_j = Coil Thickness *
+! Number of Turns / Electrode Area. The CoilSolver solves two cut potentials,
+! CoilPot and CoilPotB, cut at different places. Unscaled, each is pinned to
+! exactly 1 and 0 on the two sides of its cut, the element layer that holds
+! nodes of both, and runs from 0 to 1 round the loop. Off that layer
+!   T = int N_j w . grad(cut potential) dV / Number of Turns
+! is, by parts, the current of N_j w through the cut, per turn: the ampere-
+! turns per turn through that cut. Both cuts must give T near 1, the same way
+! round. Off its cut layer a valid cut potential is smooth: an element there
+! across which it changes by half the loop or more as a rule means that it
+! jumps where it is not pinned, as when a cut runs along the conductor, and
+! such an element would bring its jump into T. The coil then stops as well.
+!
+! Limits of that jump rule. It also stops a valid coil when one element off
+! the cuts holds half or more of the loop's potential drop: about four
+! elements round the loop or fewer, or a strongly graded mesh (off-cut
+! resistances 3:1:1 give 0, 0.6, 0.8, 1). Two measured invalid coils with T
+! inside the window stop on it alone: the TEAM7 coil in the TRAFOLO pipeline
+! with the normal 60 degrees off (T 1.027 / 1.015, R -0.55 %, X -1.5 %, 17
+! elements) and a square loop, 90 degrees off with the conductivity fix off,
+! by a small margin (0.516 against 0.5). Another invalid shape may pass it.
+!
+! Assumptions: w divergence free and tangential to the coil surface ("Fix
+! Input Current Density" makes it so in the weak sense), and each cut crosses
+! the conductor once ("Single Coil Cut" keeps one crossing). With k crossings
+! T is the signed sum of k fluxes, about k for a valid coil, and the check
+! stops on it with its own message (only when no jump was found first): the
+! area check assumes one crossing. The window is on the magnitudes with both
+! values of the same sign: a reversed normal gives both near -1 and passes.
+!
+! What it judges: a 3D component with turns whose W vector is the CoilSolver's
+! current ("CoilCurrent" or "CoilCurrent e"). Any other component (2D, no
+! turns, a W potential, a W vector of its own) is skipped with an Info line. When it is the
+! CoilSolver's current but the CoilSolver left no closed cut data, it stops.
+!
+! Nothing is changed: no field, no N_j, no area and no "Coil Circulation".
+!------------------------------------------------------------------------------
+  SUBROUTINE CheckClosedStrandedCurrent(Comp, CompParams)
+!------------------------------------------------------------------------------
+    USE CircuitUtils
+    IMPLICIT NONE
+    TYPE(Component_t), POINTER :: Comp
+    TYPE(ValueList_t), POINTER :: CompParams
+    TYPE(Element_t), POINTER :: Element
+    TYPE(Mesh_t), POINTER :: Mesh
+    TYPE(Variable_t), POINTER :: CutPot, CutPotA, CutPotB
+    TYPE(VariableHandle_t) :: Wvec_h
+    TYPE(Nodes_t), SAVE :: Nodes
+    TYPE(GaussIntegrationPoints_t) :: IP
+    REAL(KIND=dp), ALLOCATABLE :: Basis(:), dBasisdx(:,:), Cut(:,:)
+    REAL(KIND=dp) :: detJ, w(3), Mult(2), MultMax, MultMin, Flux(2), CutTurns(2), Crossings, &
+        Span, MaxSpan, Jumps
+    INTEGER :: t, n, gp, b, nmax, k
+    LOGICAL :: stat, Found, UseWvec, Parallel, OnCut(2), Valid, JumpHere
+    CHARACTER(LEN=MAX_NAME_LEN) :: WName, Who, RawName
+    CHARACTER(*), PARAMETER :: Caller = 'Circuits_Init'
+    CHARACTER(*), PARAMETER :: MultName(2) = [ CHARACTER(32) :: &
+        'Coil Potential Multiplier', 'Coil Potential Multiplier B' ]
+    ! The CoilSolver sets the nodes of its cut to exactly 0 and 1 before it
+    ! scales them (UpdateDirichletDof); undoing the scaling adds round-off only
+    ! (at most 7e-12 seen). A node off the cut lies strictly between, by a share
+    ! of the loop (at least 2e-3 seen). 1e-6 leaves five orders to the first and
+    ! three to the second: a missed pin would turn the real cut into a "jump"
+    ! and stop a valid coil, the worse error. The cut layer is known by its
+    ! pinned nodes, not by the spread of the values over an element, which a
+    ! coarse element off the cut can have too.
+    REAL(KIND=dp), PARAMETER :: PinnedTol = 1.0e-6_dp
+    ! Off the cut layer a smooth cut potential changes over an element by about
+    ! the element's share of the loop (1/3 on a ring of 4 hexahedra round). Half
+    ! the loop or more there is as a rule a jump the CoilSolver did not pin, or
+    ! else a mesh too coarse round the loop (see the limits above).
+    REAL(KIND=dp), PARAMETER :: JumpSpan = 0.5_dp
+    REAL(KIND=dp), PARAMETER :: MinTurns = 0.85_dp, MaxTurns = 1.15_dp
+!------------------------------------------------------------------------------
+
+    Mesh => CurrentModel % Mesh
+    Who = 'Component '//I2S(Comp % ComponentId)
+
+    ! Only what the check can judge. The 2D stranded assembly has its own
+    ! direction, and a W vector not from the CoilSolver owes nothing to its cuts.
+    IF (CoordinateSystemDimension() /= 3) THEN
+      CALL Info(Caller, TRIM(Who)//' closed stranded coil not checked: 2D', Level=5)
+      RETURN
+    END IF
+    ! No turns: nothing flows, and T would be 0/0.
+    IF (Comp % nofturns == 0._dp .OR. Comp % N_j == 0._dp) THEN
+      CALL Info(Caller, TRIM(Who)//' closed stranded coil not checked: no turns', Level=5)
+      RETURN
+    END IF
+    CALL GetStrandedDirectionField(CompParams, UseWvec, RawName)
+    k = StringToLowerCase(WName, RawName, .TRUE.)
+    IF (.NOT. UseWvec .OR. (WName /= 'coilcurrent' .AND. WName /= 'coilcurrent e')) THEN
+      CALL Info(Caller, TRIM(Who)//' closed stranded coil not checked: its direction field '// &
+          'is not the CoilSolver current "CoilCurrent e"', Level=5)
+      RETURN
+    END IF
+
+    ! The CoilSolver stores the multipliers only on a partition that holds the
+    ! coil, all of them the same value; reducing hands it to every partition
+    ! (as in ComputeClosedMassiveCirculation).
+    DO b = 1, 2
+      Mult(b) = ListGetConstReal(CompParams, MultName(b), Found)
+      IF (.NOT. Found) Mult(b) = 0._dp
+      IF (ParEnv % PEs > 1) THEN
+        MultMax = ParallelReduction(Mult(b), 2)
+        MultMin = ParallelReduction(Mult(b), 1)
+        Mult(b) = MERGE(MultMax, MultMin, ABS(MultMax) >= ABS(MultMin))
+      END IF
+    END DO
+    CutPotA => VariableGet(Mesh % Variables, 'CoilPot')
+    CutPotB => VariableGet(Mesh % Variables, 'CoilPotB')
+    IF (ANY(Mult == 0._dp) .OR. .NOT. (ASSOCIATED(CutPotA) .AND. ASSOCIATED(CutPotB))) &
+        CALL Fatal(Caller, TRIM(Who)//' is a closed stranded coil along the CoilSolver '// &
+        'current, but the CoilSolver left no closed cuts for it: is "Coil Closed" on the '// &
+        'CoilSolver and the coil body in its equation?')
+
+    CALL ListInitElementVariable(Wvec_h, WName, Found = Found)
+    IF (.NOT. Found) CALL Fatal(Caller, TRIM(Who)//': W vector "'//TRIM(WName)//'" not found')
+
+    ! Summed over this partition's elements: reduced only when the mesh really is
+    ! split, see CircuitsPartitionedMesh().
+    Parallel = CircuitsPartitionedMesh()
+
+    nmax = MAX(Mesh % MaxElementNodes, Mesh % MaxElementDOFs)
+    ALLOCATE(Basis(nmax), dBasisdx(nmax,3), Cut(nmax,2))
+
+    Flux = 0._dp
+    MaxSpan = 0._dp
+    Jumps = 0._dp
+    DO t = 1, Mesh % NumberOfBulkElements
+      Element => Mesh % Elements(t)
+      ! A halo copy of an element of another partition is summed there.
+      IF (Parallel) THEN
+        IF (Element % PartIndex /= ParEnv % MyPE) CYCLE
+      END IF
+      IF (.NOT. ASSOCIATED(GetComponentParams(Element), CompParams)) CYCLE
+      n = Element % TYPE % NumberOfNodes
+
+      ! Each cut potential unscaled, and whether this element is in its cut:
+      ! a node pinned to 0 and a node pinned to 1. An element that jumps in
+      ! both potentials counts once.
+      JumpHere = .FALSE.
+      DO b = 1, 2
+        CutPot => CutPotA
+        IF (b == 2) CutPot => CutPotB
+        IF (ANY(CutPot % Perm(Element % NodeIndexes(1:n)) == 0)) CALL Fatal(Caller, &
+            TRIM(Who)//': the CoilSolver is not active on all of the coil')
+        Cut(1:n,b) = CutPot % Values(CutPot % Perm(Element % NodeIndexes(1:n))) / Mult(b)
+        OnCut(b) = ANY(ABS(Cut(1:n,b)) <= PinnedTol) .AND. ANY(ABS(Cut(1:n,b) - 1._dp) <= PinnedTol)
+        IF (.NOT. OnCut(b)) THEN
+          Span = MAXVAL(Cut(1:n,b)) - MINVAL(Cut(1:n,b))
+          MaxSpan = MAX(MaxSpan, Span)
+          IF (Span >= JumpSpan) JumpHere = .TRUE.
+        END IF
+      END DO
+      IF (JumpHere) Jumps = Jumps + 1
+      IF (ALL(OnCut)) CYCLE
+
+      CALL GetElementNodes(Nodes, UElement = Element)
+      IP = GaussPoints(Element)
+      DO gp = 1, IP % n
+        stat = ElementInfo(Element, Nodes, IP % U(gp), IP % V(gp), IP % W(gp), &
+            detJ, Basis, dBasisdx)
+        w = ListGetElementVectorSolution(Wvec_h, Basis, Element, dofs = 3)
+        DO b = 1, 2
+          IF (.NOT. OnCut(b)) Flux(b) = Flux(b) + IP % s(gp) * detJ * &
+              SUM(w * MATMUL(Cut(1:n,b), dBasisdx(1:n,:)))
+        END DO
+      END DO
+    END DO
+    DEALLOCATE(Basis, dBasisdx, Cut)
+
+    IF (Parallel) THEN
+      DO b = 1, 2
+        Flux(b) = ParallelReduction(Flux(b))
+      END DO
+    END IF
+    CutTurns = Flux * Comp % N_j / Comp % nofturns
+    IF (Parallel) THEN
+      MaxSpan = ParallelReduction(MaxSpan, 2)
+      Jumps = ParallelReduction(Jumps)
+    END IF
+
+    WRITE(Message,'(A,2ES14.6,A,F6.3)') TRIM(Who)// &
+        ' closed stranded coil ampere-turns per turn through the two cuts: ', CutTurns, &
+        ', largest change of a cut potential over an element off its cut: ', MaxSpan
+    CALL Info(Caller, Message, Level=5)
+
+    ! Both the same way round, both near 1, no unpinned jump. Written so that a
+    ! NaN fails too.
+    Valid = CutTurns(1) * CutTurns(2) > 0._dp .AND. ALL(ABS(CutTurns) >= MinTurns) .AND. &
+        ALL(ABS(CutTurns) <= MaxTurns) .AND. Jumps == 0._dp
+    IF (Valid) RETURN
+
+    IF (Jumps > 0._dp) THEN
+      WRITE(Message,'(A,ES11.4,A,ES11.4,A,I0,A)') TRIM(Who)//' closed stranded coil carries ', &
+          CutTurns(1), ' and ', CutTurns(2), ' ampere-turns per turn through the two CoilSolver '// &
+          'cuts, expected near 1, and its cut potentials change by half the loop or more over ', &
+          NINT(Jumps), ' elements away from their cuts. Either the cuts do not cross the coil '// &
+          'cleanly (check "Coil Normal", "Coil Center" and that the coil is a closed loop) '// &
+          'or one element away from the cuts holds half or more of the loop''s potential '// &
+          'drop (a coil mesh too coarse or too strongly graded round the loop).'
+      CALL Fatal(Caller, Message)
+    END IF
+
+    ! Both near the same whole number k > 1: likely k crossings of each cut.
+    Crossings = ANINT(ABS(CutTurns(1)))
+    IF (Crossings >= 2._dp .AND. CutTurns(1) * CutTurns(2) > 0._dp .AND. &
+        ALL(ABS(CutTurns) >= MinTurns * Crossings) .AND. ALL(ABS(CutTurns) <= MaxTurns * Crossings)) THEN
+      WRITE(Message,'(A,ES11.4,A,ES11.4,A,I0,A)') TRIM(Who)//' closed stranded coil carries ', &
+          CutTurns(1), ' and ', CutTurns(2), ' ampere-turns per turn through the two CoilSolver '// &
+          'cuts, expected near 1: either each cut crosses the coil ', NINT(Crossings), ' times, '// &
+          'and the check assumes one ("Single Coil Cut = Logical True" on the CoilSolver keeps '// &
+          'one), or "Electrode Area" is that many times too small.'
+      CALL Fatal(Caller, Message)
+    END IF
+    WRITE(Message,'(A,ES11.4,A,ES11.4,A)') TRIM(Who)//' closed stranded coil carries ', &
+        CutTurns(1), ' and ', CutTurns(2), ' ampere-turns per turn through the two CoilSolver '// &
+        'cuts, expected near 1. Its direction field (W vector "'//TRIM(WName)//'") is not its '// &
+        'current round the loop: check "Coil Normal", "Coil Center", "Electrode Area" and '// &
+        'that the coil really is a closed loop.'
+    CALL Fatal(Caller, Message)
+!------------------------------------------------------------------------------
+  END SUBROUTINE CheckClosedStrandedCurrent
 !------------------------------------------------------------------------------
 
 !------------------------------------------------------------------------------

@@ -1,0 +1,33 @@
+! DEV-1708: a stale "Coil Normal", 90 degrees off the ring's axis and in the
+! ring's plane. The CoilSolver cuts run along the conductor, its current is no
+! current round the ring (0.51 and 0.49 ampere-turns per turn through the
+! cuts, and the cut potentials jump off their cuts), and Circuits_Init must
+! stop instead of solving with it (CheckClosedStrandedCurrent). Without the
+! check this solves with R and L far off (L 1.6e-8 H instead of 4.2e-6 H).
+Check Keywords "Warn"
+INCLUDE sif/ring-circuits.definitions
+Header 1
+   Mesh DB "." "rings"
+End
+Simulation 1
+   Max Output Level = 5
+   Coordinate System = Cartesian 3D
+   Coordinate Mapping(3) = 1 2 3
+   Coordinate Scaling = 0.01
+   Simulation Type = Steady
+   Steady State Max Iterations = 1
+   Output Intervals = 1
+   Angular Frequency = 314.159265359
+End
+INCLUDE sif/model.inc
+Component 1  !---- ring 1: closed stranded coil along the CoilSolver's current
+   Name = String ring1
+   Master Bodies = Integer 2
+   Coil Type = String stranded
+   Coil Use W Vector = Logical True
+   W Vector Variable Name = String "CoilCurrent e"
+   Electrode Area = Real 6.25e-6
+   Number of Turns = Real 10
+   Coil Normal(3) = Real 1 0 0
+   Coil Closed = Logical True
+End

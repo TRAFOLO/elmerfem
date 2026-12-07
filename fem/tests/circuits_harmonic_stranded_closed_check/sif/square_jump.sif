@@ -1,0 +1,135 @@
+! DEV-1708: the jump-only stop of CheckClosedStrandedCurrent. A square loop
+! (square.grd: 80 x 40 mm outside, conductor 10 x 10 mm, 10-turn closed
+! stranded coil along the CoilSolver's current) with a stale "Coil Normal",
+! 90 degrees off and in the loop's plane, and "Coil Conductivity Fix" off.
+! Both cuts then carry 0.88 and 0.89 ampere-turns per turn, inside the
+! 0.85..1.15 window, but the cut potentials change by more than half the loop
+! (0.516) over elements away from their cuts: Circuits_Init must stop on that.
+! Without the check this solves with R 1.75e-3 instead of 3.40e-3 Ohm.
+Check Keywords "Warn"
+INCLUDE sif/ring-circuits.definitions
+Header 1
+   Mesh DB "." "square"
+End
+Initial Condition 1
+   A re {e} = Real 0
+   A im {e} = Real 0
+End
+Simulation 1
+   Max Output Level = 5
+   Coordinate System = Cartesian 3D
+   Coordinate Scaling = 0.001
+   Simulation Type = Steady
+   Steady State Max Iterations = 1
+   Angular Frequency = 314.159265359
+   Output Intervals = 1
+End
+Solver 1
+   Exec Solver = Before All
+   Equation = "CoilSolver"
+   Procedure = "CoilSolver" "CoilSolver"
+   Steady State Convergence Tolerance = 1e-06
+   Linear System Solver = "Iterative"
+   Linear System Preconditioning = ILU2
+   Linear System Max Iterations = 5000
+   Linear System Convergence Tolerance = 1e-10
+   Linear System Iterative Method = BiCGStab
+   Linear System Abort Not Converged = True
+   Linear System Residual Output = 1000
+   Normalize Coil Current = Logical True
+   Fix Input Current Density = Logical True
+   Nonlinear System Consistent Norm = Logical True
+   Coil Closed = Logical True
+   Narrow Interface = Logical True
+   Calculate Elemental Fields = Logical True
+   Coil Conductivity Fix = Logical False
+End
+Solver 2
+   Exec Solver = Always
+   Equation = Circuits
+   Variable = X
+   No Matrix = Logical True
+   Procedure = "CircuitsAndDynamics" "CircuitsAndDynamicsHarmonic"
+End
+Solver 3
+   Exec Solver = Always
+   Equation = "MGDynamics"
+   Procedure = "MagnetoDynamics" "WhitneyAVHarmonicSolver"
+   Variable = "A[A re:1 A im:1]"
+   Angular Frequency = 314.159265359
+   Linear System Symmetric = Logical True
+   Linear System Complex = Logical True
+   Export Lagrange Multiplier = Logical True
+   Linear System Solver = Iterative
+   Linear System Iterative Method = BicgstabL
+   Linear System preconditioning = Circuit
+   Linear System Convergence Tolerance = 1.e-10
+   Linear System Max Iterations = 5000
+   Linear System Residual Output = 1000
+   BicgStabL Polynomial Degree = 4
+   Steady State Convergence Tolerance = 1e-08
+End
+Solver 4
+   Exec Solver = Always
+   Equation = Circuits Output
+   Procedure = "CircuitsAndDynamics" "CircuitsOutput"
+End
+Solver 5
+   Exec Solver = After timestep
+   Equation = "sv"
+   Procedure = "SaveData" "SaveScalars"
+   Filename = square_jump.dat
+End
+Equation 1
+   Active Solvers(1) = 3
+End
+Equation 2
+   Active Solvers(5) = 1 2 3 4 5
+End
+Material 1
+   Electric Conductivity = 0
+   Relative Permeability = 1
+End
+Material 2
+   Relative Permeability = 1
+   Electric Conductivity = 58e6
+End
+Body 1
+   Target Bodies(1) = 1
+   Equation = 2
+   Material = 2
+   Initial Condition = 1
+   Body Force = 1
+End
+Body 2
+   Target Bodies(1) = 2
+   Equation = 1
+   Material = 1
+   Initial Condition = 1
+End
+Body 3
+   Target Bodies(1) = 3
+   Equation = 1
+   Material = 1
+   Initial Condition = 1
+End
+Component 1
+   Name = String coil
+   Master Bodies = Integer 1
+   Coil Type = String stranded
+   Coil Use W Vector = Logical True
+   W Vector Variable Name = String "CoilCurrent e"
+   Electrode Area = Real 0.0001
+   Number of Turns = Real 10
+   Coil Normal(3) = Real 1 0 0
+   Coil Closed = Logical True
+End
+Body Force 1
+   S1 Re = Real 1
+   S1 Im = Real 0
+End
+Boundary Condition 1
+   Target Boundaries(6) = 1 2 3 4 5 6
+   A re {e} = Real 0
+   A im {e} = Real 0
+End

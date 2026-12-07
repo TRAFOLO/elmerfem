@@ -1,0 +1,30 @@
+! DEV-1708: "Coil Normal" 10 degrees off the ring's axis. Both CoilSolver cuts
+! still cross the ring, so the check passes (0.994 ampere-turns per turn
+! through each cut) and the case runs to the end.
+Check Keywords "Warn"
+INCLUDE sif/ring-circuits.definitions
+Header 1
+   Mesh DB "." "rings"
+End
+Simulation 1
+   Max Output Level = 5
+   Coordinate System = Cartesian 3D
+   Coordinate Mapping(3) = 1 2 3
+   Coordinate Scaling = 0.01
+   Simulation Type = Steady
+   Steady State Max Iterations = 1
+   Output Intervals = 1
+   Angular Frequency = 314.159265359
+End
+INCLUDE sif/model.inc
+Component 1  !---- ring 1: closed stranded coil along the CoilSolver's current
+   Name = String ring1
+   Master Bodies = Integer 2
+   Coil Type = String stranded
+   Coil Use W Vector = Logical True
+   W Vector Variable Name = String "CoilCurrent e"
+   Electrode Area = Real 6.25e-6
+   Number of Turns = Real 10
+   Coil Normal(3) = Real 0.173648178 0 0.984807753
+   Coil Closed = Logical True
+End

@@ -1974,6 +1974,10 @@ BLOCK
         CompParams => Model % Components(c) % Values
         IF(.NOT.ASSOCIATED(CompParams)) CYCLE
         IF(.NOT.GetLogical(CompParams,'Coil Closed',Found)) CYCLE
+        ! Why: a closed stranded coil now carries 'Coil Closed' too, for the
+        ! check of its current only. Before: TRAFOLO did not write the key for
+        ! a stranded coil, so none got here. Limits: none pinned, as before.
+        IF(GetString(CompParams,'Coil Type',Found) == 'stranded') CYCLE
         IF(.NOT.GetLogical(CompParams,'Activate Constraint',Found)) CYCLE
         ! The closed massive coil is driven only through its cut potential,
         ! which the nodal constraint cancels: the solution would be zero.
