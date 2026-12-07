@@ -163,6 +163,46 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   with the new grad W; a model that reversed `Coil Normal` to make up for the old sense must take
   that back. The test covers the harmonic pairing of a massive and a stranded W vector coil only.
   Test: `circuits_harmonic_closed_series_sense`.
+- Check of a closed stranded coil (`Coil Closed` on a `stranded` component,
+  `CheckClosedStrandedCurrent`, DEV-1708; formula and assumptions in the routine header). With a
+  stale `Coil Normal` the CoilSolver cuts run along the conductor and the coil solved without a word
+  with a wrong result (TEAM7 coil: R -20 %, X -67 %). `Circuits_Init` now measures the ampere-turns
+  per turn that `N_j w` carries through each of the two cuts, leaving out each cut's element layer
+  (elements with a node pinned to 0 and one pinned to 1, to 1e-6; measured pin error at most 7e-12,
+  nearest free node 2e-3 away). It stops when the two values are not both in 0.85..1.15 the same way
+  round, and when a cut potential changes by half the loop or more over an element off its cut (a
+  jump the CoilSolver did not pin). Both values near the same whole number k >= 2: the message
+  names k crossings (`Single Coil Cut`) or an `Electrode Area` k times too small. Checked only in 3D
+  with turns and `Coil Use W Vector` on `CoilCurrent` / `CoilCurrent e`; otherwise an Info line and
+  no check. With the CoilSolver current selected but no closed cut data it stops. It changes no
+  field, area, `N_j` or `Coil Circulation`. The one-node pinning of closed coils in the A-V solvers
+  skips stranded components: for models written by TRAFOLO nothing changes (it never wrote the key
+  for a stranded coil); a hand-written stranded component with the key
+  (and `Activate Constraint`), pinned before, no longer is.
+  Measured (scratch cases, harmonic and transient; R, L of every valid case identical with and
+  without the key): thin and thick rings 0.994 / 0.997, square loop 1.019..1.021, TEAM7 racetrack
+  1.003 (conductivity fix and single cut on and off, normals up to 45 degrees off); hexahedral rings
+  of 4, 6, 8, 16 elements round 0.943, 0.962, 0.977, 0.994, ElmerGrid rings of 8 and 16 round 0.902
+  and 0.975, netgen rings of about 5, 7, 9 tetrahedra round 1.082, 1.048, 1.022; largest change off
+  the cuts in valid cases 0.35. Normal 90 degrees off: all stop (TEAM7 1.28..1.31). Area off by 3:
+  0.30..0.36 and 2.98..3.06. A ring of 3 elements round is below what the CoilSolver handles (it
+  fails without `Single Coil Cut`; with it the current is a third, R a ninth) and stops.
+  Limits: the jump rule also stops a valid coil when one element off the cuts holds half or more of
+  the loop's potential drop (about four elements round or fewer, or a strongly graded mesh); the
+  message names that cause too. Two measured invalid coils with both values inside the window stop
+  on the jump rule alone: the TEAM7 coil in the TRAFOLO pipeline with the normal 60 degrees off (T
+  1.027 / 1.015, R -0.55 %, X -1.5 %, jump in 17 elements; 45 degrees off runs unchanged, 75 and 90
+  degrees stop at 1.27 / 1.26 and 1.30 / 1.28 with jumps) and the square loop, 90 degrees off with
+  the conductivity fix off (0.88 / 0.89), by a small margin, 0.516 against 0.5. Another invalid
+  shape may pass. The window is on the magnitudes with both values of the same sign (a reversed
+  normal gives both near -1 and passes); the k-crossings message appears only when no jump was
+  found first. Only a component that carries `Coil Closed` itself is checked; one crossing of each
+  cut is assumed, no two-crossing body was run; a W vector of its own is skipped, while the
+  CoilSolver current is held to the 0.85..1.15 window. With `Coil Closed` a stranded component also skips the
+  W-flux correction of the electrode area (DEV-1624), as before this check. Tests:
+  `circuits_harmonic_stranded_closed_check` (normal 10 degrees off runs; stale normal and the square
+  loop stop on the jump, wrong area on the window), `circuits_harmonic_closed_series_sense`
+  (stranded ring with the key).
 - `WPotentialSolver` (`Wsolve`) grows its rotation matrix buffer to the element it saves; on a
   mesh mixing element types (tetrahedra and wedges in a coil) it wrote past the buffer left by the
   last assembled element and corrupted the heap (DEV-1545).
