@@ -4063,8 +4063,11 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
   IF( LamStackPowerSeen > 0 .AND. ABS(LamSheetEnergy) > 0.0_dp ) THEN
     ! The field energies were published before the sheets were integrated
     Energy(2) = Energy(2) + LamSheetEnergy
+    ! The sheets are linear: their coenergy equals their energy
+    Energy(3) = Energy(3) + LamSheetEnergy
     IF ( ListGetLogical( SolverParams,'Separate Magnetic Energy',Found ) ) THEN
       CALL ListAddConstReal(Model % Simulation,'res: Magnetic Field Energy',Energy(2))
+      CALL ListAddConstReal(Model % Simulation,'res: Magnetic Coenergy',Energy(3))
     ELSE
       CALL ListAddConstReal(Model % Simulation,'res: ElectroMagnetic Field Energy',SUM(Energy(1:2)))
     END IF
@@ -4538,6 +4541,8 @@ CONTAINS
         END IF
 
         Energy(2) = Energy(2) + GapLength_ip*s*0.5*R_ip*B2
+        ! The gap is linear: its coenergy equals its energy
+        Energy(3) = Energy(3) + GapLength_ip*s*0.5*R_ip*B2
 
         DO p=1,n
           IF(HasLeft) LeftFORCE(LeftMap(p), 1:3) = LeftFORCE(LeftMap(p), 1:3) + s*NF_ip_l(p,1:3)
