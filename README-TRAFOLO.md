@@ -203,6 +203,17 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   `circuits_harmonic_stranded_closed_check` (normal 10 degrees off runs; stale normal and the square
   loop stop on the jump, wrong area on the window), `circuits_harmonic_closed_series_sense`
   (stranded ring with the key).
+- `CoilSolver` skips a coil set on boundaries (DEV-491). A coil component with `Master BCs` and
+  neither `Master Bodies` nor `Body`, such as a massive coil with the impedance boundary, stopped
+  the run ("Coil fitting requires > Master Bodies <"), so it could not share a model with a closed
+  coil, which runs the CoilSolver. It is now skipped with an Info line; a coil component with
+  neither bodies nor boundaries still stops. Limits: a skipped coil gets no CoilSolver current;
+  with only such coils the CoilSolver takes the coil of its Solver section, as with no coil
+  component; when component 1 is one, the check that `Coil Normal` and `Coil Center` are not in
+  the Solver section is skipped, as for a component 1 that is no coil. No test of its own.
+  Measured in TRAFOLO cases, an impedance-boundary bar next to a closed foil or litz ring: ring R
+  and X within 0.006 % of the foil ring alone and of the litz ring with the bar's impedance
+  boundary off, the bar within 0.12 % of the bar alone.
 - `WPotentialSolver` (`Wsolve`) grows its rotation matrix buffer to the element it saves; on a
   mesh mixing element types (tetrahedra and wedges in a coil) it wrote past the buffer left by the
   last assembled element and corrupted the heap (DEV-1545).

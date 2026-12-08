@@ -362,7 +362,18 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
 
       TargetBodies => ListGetIntegerArray( CoilList,'Master Bodies',Found )
       IF( .NOT. Found ) TargetBodies => ListGetIntegerArray( CoilList,'Body',Found )
-      IF( .NOT. Found ) CALL Fatal(Caller,'Coil fitting requires > Master Bodies <')
+      IF( .NOT. Found ) THEN
+        ! Why: a coil on boundaries only ("Master BCs"), such as a massive coil with
+        ! the impedance boundary, has no bulk for this solver to fit; the circuit and
+        ! field solvers handle it. Before: it stopped here, so it could not share a
+        ! model with a closed coil, which runs this solver. Limits: such a coil gets
+        ! no CoilSolver current; a coil with neither bodies nor boundaries still stops.
+        IF( ListCheckPresent( CoilList,'Master BCs' ) ) THEN
+          CALL Info(Caller,'Skipping coil on boundaries in Component: '//I2S(i),Level=7)
+          CYCLE
+        END IF
+        CALL Fatal(Caller,'Coil fitting requires > Master Bodies <')
+      END IF
 
       CALL Info(Caller,'Treating coil in Component: '//I2S(i),Level=7)
       CoilBodies(TargetBodies) = .TRUE.
