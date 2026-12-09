@@ -711,8 +711,8 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   polynomial term of a foil winding, per turn of a flat wire and per cell and strand of a foil
   sheet, thousands of columns for a few windings. They are now written only with the
   CircuitsOutput solver keyword `Save Circuit Dofs = Logical True`; voltages, currents and every
-  `*_component(k)` scalar are unchanged. The 108 tests that run CircuitsOutput pass unchanged
-  (`circuits_harmonic_foilsheet`: 17 scalars instead of 97).
+  `*_component(k)` scalar are unchanged. `circuits_harmonic_foilsheet` checks the default (17
+  scalars instead of 97), `circuits_transient_foilsheet` the keyword.
 
 ## Building the distributed bundle
 
