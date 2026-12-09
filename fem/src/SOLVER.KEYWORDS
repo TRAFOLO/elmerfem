@@ -1024,6 +1024,8 @@ Solver:Integer:     'Slave Solvers'
 Solver:Integer:     'Master Solver'
 Solver:Integer:     'Circuit Solver'
 Solver:String:      'Circuit Namespace'
+! CircuitsOutput: also save the extra dofs of foil, flat wire and foil sheet windings (default off).
+Solver:Logical:     'Save Circuit Dofs'
 Solver:Integer:     'Solid Solver Index'
 Solver:Integer:     'Start GRPulay after iterations'
 Solver:Integer:     'Stream Function First Node'

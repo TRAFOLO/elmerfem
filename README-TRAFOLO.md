@@ -706,6 +706,13 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   temperatures from -HUGE to +HUGE C, NaN and +-Infinity, and 74 970 calls with each parameter NaN,
   +-Infinity, +-HUGE, -1, 0, 1e-300 or 1e300 for every orientation code, all finite and >= 0, the
   last-resort h never needed).
+- Circuit scalars without the winding dofs (DEV-1724). `CircuitsOutput` wrote two scalars (`... re dof k`,
+  `... im dof k`, or `... dof k` in transient) for every extra dof of a circuit variable: one per
+  polynomial term of a foil winding, per turn of a flat wire and per cell and strand of a foil
+  sheet, thousands of columns for a few windings. They are now written only with the
+  CircuitsOutput solver keyword `Save Circuit Dofs = Logical True`; voltages, currents and every
+  `*_component(k)` scalar are unchanged. The 108 tests that run CircuitsOutput pass unchanged
+  (`circuits_harmonic_foilsheet`: 17 scalars instead of 97).
 
 ## Building the distributed bundle
 

@@ -4605,6 +4605,7 @@ SUBROUTINE CircuitsOutput(Model,Solver,dt,Transient)
   REAL (KIND=dp), POINTER :: Acorr(:)
   CHARACTER(*), PARAMETER :: Caller = 'CircuitsOutput'
   CHARACTER(LEN=MAX_NAME_LEN), SAVE :: CktPrefix, sname
+  LOGICAL, SAVE :: SaveDofs = .FALSE.
   LOGICAL :: Parallel
   TYPE(CircuitModel_t), POINTER :: Ckt
 !------------------------------------------------------------------------------
@@ -4666,6 +4667,10 @@ SUBROUTINE CircuitsOutput(Model,Solver,dt,Transient)
 
     CktPrefix = ListGetString(SolverParams,'Scalars Prefix',Found )
     IF(.NOT. Found) CktPrefix = 'res:'
+
+    ! The extra dofs of a foil, flat wire or foil sheet winding (per polynomial term,
+    ! turn, cell or strand) run into thousands of scalars, so they are saved on request.
+    SaveDofs = ListGetLogical(SolverParams, 'Save Circuit Dofs', Found)
 
     MyGen = CircuitsGeneration()
   END IF
@@ -4832,7 +4837,7 @@ SUBROUTINE CircuitsOutput(Model,Solver,dt,Transient)
          CALL SimListAddAndOutputConstReal(&
            TRIM(Circuits(p) % names(i))//' im', crt(Cvar % ImValueId), Level=10)
 
-         IF (Cvar % pdofs /= 0 ) THEN
+         IF (Cvar % pdofs /= 0 .AND. SaveDofs) THEN
            ! The harmonic assembly places polynomial term m (m=0,...,pdofs-1) of a
            ! foil winding voltage at Cvar % ValueId + AddIndex(m+1) and its
            ! imaginary part one row further, see Add_foil_winding() and
@@ -4854,7 +4859,7 @@ SUBROUTINE CircuitsOutput(Model,Solver,dt,Transient)
          CALL SimListAddAndOutputConstReal(&
            TRIM(Circuits(p) % names(i)), crt(Cvar % ValueId), Level=10)
 
-         IF (Cvar % pdofs /= 0 ) THEN
+         IF (Cvar % pdofs /= 0 .AND. SaveDofs) THEN
            DO jj = 1, Cvar % pdofs
              CALL SimListAddAndOutputConstReal(&
                TRIM(Circuits(p) % names(i))&
