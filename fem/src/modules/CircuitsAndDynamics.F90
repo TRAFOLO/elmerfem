@@ -4605,7 +4605,7 @@ SUBROUTINE CircuitsOutput(Model,Solver,dt,Transient)
   REAL (KIND=dp), POINTER :: Acorr(:)
   CHARACTER(*), PARAMETER :: Caller = 'CircuitsOutput'
   CHARACTER(LEN=MAX_NAME_LEN), SAVE :: CktPrefix, sname
-  LOGICAL, SAVE :: SaveDofs = .FALSE.
+  LOGICAL :: SaveDofs
   LOGICAL :: Parallel
   TYPE(CircuitModel_t), POINTER :: Ckt
 !------------------------------------------------------------------------------
@@ -4668,12 +4668,13 @@ SUBROUTINE CircuitsOutput(Model,Solver,dt,Transient)
     CktPrefix = ListGetString(SolverParams,'Scalars Prefix',Found )
     IF(.NOT. Found) CktPrefix = 'res:'
 
-    ! The extra dofs of a foil, flat wire or foil sheet winding (per polynomial term,
-    ! turn, cell or strand) run into thousands of scalars, so they are saved on request.
-    SaveDofs = ListGetLogical(SolverParams, 'Save Circuit Dofs', Found)
-
     MyGen = CircuitsGeneration()
   END IF
+
+  ! The extra dofs of a foil, flat wire or foil sheet winding (per polynomial term,
+  ! turn, cell or strand) run into thousands of scalars, so they are saved on request.
+  ! Read on every call: several output solvers may report on one circuit model.
+  SaveDofs = ListGetLogical(GetSolverParams(Solver), 'Save Circuit Dofs', Found)
 
 
   IF (EEC .AND. (EEC_cnt < EEC_max)) THEN

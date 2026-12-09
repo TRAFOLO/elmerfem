@@ -122,6 +122,7 @@ Solver 8  !---- CircuitsAndDynamics, CircuitsOutput
    Exec Solver = Always
    Equation = Circuits Output
    Procedure = "CircuitsAndDynamics" "CircuitsOutput"
+   Save Circuit Dofs = Logical True
 End
 Solver 9  !---- ResultOutputSolve, ResultOutputSolver
    Exec Solver = After timestep
