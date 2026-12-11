@@ -1,0 +1,71 @@
+! Idealized radiation with the temperature field in Celsius. A 1 m strip, k = 1 W/(m K),
+! 100 C on the left; the right face radiates with emissivity 0.9 to 20 C surroundings.
+! 'Radiation Temperature Offset = 273.15' gives the radiation term absolute temperature:
+!   (100 - Ts) = 0.9 * sigma * ((Ts + 273.15)^4 - 293.15^4)   =>   Ts = 32.3523 C.
+! Without the offset the same keywords give Ts = 95.72 C.
+Check Keywords "Warn"
+
+Header
+  Mesh DB "." "strip"
+End
+
+Constants
+  Stefan Boltzmann = 5.67e-8
+  Radiation Temperature Offset = 273.15
+End
+
+Simulation
+  Max Output Level = 5
+  Coordinate System = Cartesian 2D
+  Simulation Type = Steady State
+  Steady State Max Iterations = 1
+End
+
+Body 1
+  Equation = 1
+  Material = 1
+End
+
+Equation 1
+  Active Solvers(1) = 1
+End
+
+Solver 1
+  Equation = "Heat Equation"
+  Variable = "Temperature"
+  Procedure = "HeatSolve" "HeatSolver"
+  Linear System Solver = Direct
+  Linear System Direct Method = Umfpack
+  Nonlinear System Max Iterations = 50
+  Nonlinear System Convergence Tolerance = 1.0e-10
+End
+
+Solver 2
+  Exec Solver = After All
+  Equation = "SaveScalars"
+  Procedure = "SaveData" "SaveScalars"
+  Variable 1 = Temperature
+  Operator 1 = boundary mean
+  Show Norm Index = 1
+End
+
+Material 1
+  Heat Conductivity = 1.0
+  Density = 1.0
+End
+
+Boundary Condition 1
+  Target Boundaries(1) = 1
+  Temperature = 100.0
+End
+
+Boundary Condition 2
+  Target Boundaries(1) = 2
+  Radiation = Idealized
+  Emissivity = 0.9
+  External Temperature = 20.0
+  Save Scalars = True
+End
+
+Solver 2 :: Reference Norm = Real 32.3523184
+Solver 2 :: Reference Norm Tolerance = Real 1.0e-6
