@@ -287,6 +287,10 @@ SUBROUTINE HeatSolver( Model,Solver,dt,Transient )
   REAL(KIND=dp), ALLOCATABLE :: Temps4(:), Emiss(:), Absorp(:), Reflect(:),RadiatorPowers(:)
   REAL(KIND=dp) :: Norm, StefBoltz, RadNewtonRelax, RadSumAD, RadTempOffset
   REAL(KIND=dp), ALLOCATABLE :: RadU(:), RadV(:)
+  ! Per boundary condition: the boundary condition it faces across a gap, and that one's mean temperature.
+  INTEGER, ALLOCATABLE :: FacingBC(:)
+  REAL(KIND=dp), ALLOCATABLE :: FacingTemp(:)
+  LOGICAL :: HaveFacing
   CHARACTER(LEN=MAX_NAME_LEN) :: EqName
   CHARACTER(LEN=MAX_NAME_LEN) :: Msg
   CHARACTER(*), PARAMETER :: Caller = 'HeatSolver'
@@ -461,6 +465,7 @@ SUBROUTINE HeatSolver( Model,Solver,dt,Transient )
     ! temperature: 273.15 for a field in Celsius.
     RadTempOffset = ListGetCReal( Model % Constants,'Radiation Temperature Offset',Found )
   END IF
+  HaveFacing = ListCheckPresentAnyBC( Model,'Radiation Facing Boundary' )
 
   Temperature => Solver % Variable % Values
   TempPerm => Solver % Variable % Perm
@@ -637,6 +642,7 @@ SUBROUTINE HeatSolver( Model,Solver,dt,Transient )
     IF( HaveFactors ) THEN
       CALL TabulateBoundaryAverages(Mesh, Temps4, Emiss, Absorp, Reflect)
     END IF
+    IF( HaveFacing ) CALL FacingBoundaryTemperatures()
 
     totelem = 0
 
@@ -3125,7 +3131,7 @@ CONTAINS
     REAL(KIND=dp) :: STIFF(nd,nd), FORCE(nd), ElemWeight(nd)
     REAL(KIND=dp) :: PhaseVel(3), PhaseLatentHeatAtIp, PhaseDensityAtIp
     LOGICAL :: Stat,Found,RobinBC,RadIdeal,RadDiffuse,TorBC,InfBC,PhaseChangeBC
-    INTEGER :: t,p,q,Indexes(n)
+    INTEGER :: t,p,q,Indexes(n),BCid
     CHARACTER(LEN=MAX_NAME_LEN) :: NameStr
     TYPE(GaussIntegrationPoints_t) :: IP
     TYPE(ValueList_t), POINTER :: BC
@@ -3141,6 +3147,7 @@ CONTAINS
 
     BC => GetBC(Element)
     IF (.NOT.ASSOCIATED(BC) ) RETURN
+    BCid = GetBCId(Element)
 
     tid = 1
     !$ tid = omp_get_thread_num() + 1
@@ -3319,6 +3326,9 @@ CONTAINS
         IF(.NOT. Found ) THEN
           RadText = ListGetElementReal( ExtTemp_h, Basis, Element, Found )
         END IF
+        IF( HaveFacing ) THEN
+          IF( FacingBC(BCid) > 0 ) RadText = FacingTemp(BCid)
+        END IF
 
         Emis = ListGetElementRealParent( EmisMat_h, Basis, Element = Element, Found = Found )
         IF( .NOT. Found ) THEN
@@ -3395,6 +3405,69 @@ CONTAINS
 !------------------------------------------------------------------------------
 
 
+
+!------------------------------------------------------------------------------
+! A boundary with 'Radiation Facing Boundary = <tag>' radiates to the boundary
+! with that tag instead of the surroundings: two faces across a narrow gap.
+! Here: the area-weighted mean temperature of each facing boundary, from the
+! last iterate. The idealized radiation term uses it as external temperature,
+! so with Emissivity = 1/(1/e1+1/e2-1) on both faces the net flux is the
+! parallel-plate exchange sigma*(T1^4-T2^4)/(1/e1+1/e2-1), in both directions.
+!------------------------------------------------------------------------------
+  SUBROUTINE FacingBoundaryTemperatures()
+!------------------------------------------------------------------------------
+    TYPE(Element_t), POINTER :: Element
+    INTEGER, POINTER :: Targets(:)
+    REAL(KIND=dp), ALLOCATABLE :: SumA(:), SumTA(:)
+    REAL(KIND=dp) :: A
+    INTEGER :: i, j, bc, tag, n, nbc
+    LOGICAL :: Found
+
+    nbc = Model % NumberOfBCs
+    ! The keyword names a mesh boundary tag; after loading, an element's constraint
+    ! is the number of the boundary condition whose 'Target Boundaries' hold that tag.
+    IF( .NOT. ALLOCATED(FacingBC) ) THEN
+      ALLOCATE( FacingBC(nbc), FacingTemp(nbc) )
+      FacingBC = 0
+      DO bc = 1, nbc
+        tag = ListGetInteger( Model % BCs(bc) % Values,'Radiation Facing Boundary',Found )
+        IF( tag < 1 ) CYCLE
+        DO j = 1, nbc
+          Targets => ListGetIntegerArray( Model % BCs(j) % Values,'Target Boundaries',Found )
+          IF( Found ) THEN
+            IF( ANY( Targets == tag ) ) FacingBC(bc) = j
+          END IF
+        END DO
+        IF( FacingBC(bc) == 0 ) CALL Fatal(Caller,'No boundary condition targets '//&
+            'Radiation Facing Boundary '//I2S(tag))
+      END DO
+    END IF
+
+    ALLOCATE( SumA(nbc), SumTA(nbc) )
+    SumA = 0.0_dp
+    SumTA = 0.0_dp
+    DO i = Mesh % NumberOfBulkElements + 1, Mesh % NumberOfBulkElements + Mesh % NumberOfBoundaryElements
+      Element => Mesh % Elements(i)
+      bc = Element % BoundaryInfo % Constraint
+      IF( bc < 1 .OR. bc > nbc ) CYCLE
+      n = Element % TYPE % NumberOfNodes
+      IF( ANY( TempPerm(Element % NodeIndexes(1:n)) == 0 ) ) CYCLE
+      A = BCAssemblyFraction(Element) * ElementArea( Mesh, Element, n )
+      SumA(bc) = SumA(bc) + A
+      SumTA(bc) = SumTA(bc) + A * SUM( Temperature(TempPerm(Element % NodeIndexes(1:n))) ) / n
+    END DO
+
+    DO bc = 1, nbc
+      j = FacingBC(bc)
+      IF( j < 1 ) CYCLE
+      A = ParallelReduction( SumA(j) )
+      IF( A <= 0.0_dp ) CALL Fatal(Caller,'Radiation Facing Boundary of boundary condition '//&
+          I2S(bc)//' has no temperature')
+      FacingTemp(bc) = ParallelReduction( SumTA(j) ) / A
+    END DO
+!------------------------------------------------------------------------------
+  END SUBROUTINE FacingBoundaryTemperatures
+!------------------------------------------------------------------------------
 
 !------------------------------------------------------------------------------
 ! To save some time tabulate the data needed for the diffuse gray radiation.
