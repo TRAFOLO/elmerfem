@@ -285,7 +285,7 @@ SUBROUTINE HeatSolver( Model,Solver,dt,Transient )
   REAL(KIND=dp), POINTER :: Temperature(:)
   INTEGER, POINTER :: TempPerm(:)
   REAL(KIND=dp), ALLOCATABLE :: Temps4(:), Emiss(:), Absorp(:), Reflect(:),RadiatorPowers(:)
-  REAL(KIND=dp) :: Norm, StefBoltz, RadNewtonRelax, RadSumAD
+  REAL(KIND=dp) :: Norm, StefBoltz, RadNewtonRelax, RadSumAD, RadTempOffset
   REAL(KIND=dp), ALLOCATABLE :: RadU(:), RadV(:)
   CHARACTER(LEN=MAX_NAME_LEN) :: EqName
   CHARACTER(LEN=MAX_NAME_LEN) :: Msg
@@ -453,9 +453,13 @@ SUBROUTINE HeatSolver( Model,Solver,dt,Transient )
 
   HaveCheckLatentHeat = ListCheckPresentAnyEquation( Model,'Check Latent Heat Release')
 
+  RadTempOffset = 0.0_dp
   IF( HaveFactors ) THEN
     StefBoltz = ListGetConstReal( Model % Constants,&
         'Stefan Boltzmann',UnfoundFatal=HaveFactors)
+    ! Added to the field in the idealized radiation term, which needs absolute
+    ! temperature: 273.15 for a field in Celsius.
+    RadTempOffset = ListGetCReal( Model % Constants,'Radiation Temperature Offset',Found )
   END IF
 
   Temperature => Solver % Variable % Values
@@ -3115,7 +3119,7 @@ CONTAINS
     LOGICAL :: VecAsm, DiffuseGray
     LOGICAL, INTENT(INOUT) :: InitHandles
 !------------------------------------------------------------------------------
-    REAL(KIND=dp) :: F,C,Weight, T0, &
+    REAL(KIND=dp) :: F,C,Weight, T0, Ta, Tb, &
         RadC, RadF, RadText, Text, Emis, AssFrac
     REAL(KIND=dp) :: Basis(nd),DetJ,Coord(3),Normal(3)
     REAL(KIND=dp) :: STIFF(nd,nd), FORCE(nd), ElemWeight(nd)
@@ -3335,12 +3339,13 @@ CONTAINS
           T0 = SUM( Basis(1:n) * Temperature(TempPerm(Element % NodeIndexes)))
         END IF
 
+        Ta = T0 + RadTempOffset
+        Tb = RadText + RadTempOffset
         IF( Newton ) THEN
-          RadC = StefBoltz * Emis * 4*T0**3
-          RadF = StefBoltz * Emis * (3*T0**4+RadText**4)
+          RadC = StefBoltz * Emis * 4*Ta**3
+          RadF = StefBoltz * Emis * (4*Ta**3*T0 - Ta**4 + Tb**4)
         ELSE
-          RadC = Emis * StefBoltz * (T0**3 + &
-              T0**2*RadText+T0*RadText**2 + RadText**3)
+          RadC = Emis * StefBoltz * (Ta**3 + Ta**2*Tb + Ta*Tb**2 + Tb**3)
           RadF = RadC * RadText
         END IF
       ELSE
