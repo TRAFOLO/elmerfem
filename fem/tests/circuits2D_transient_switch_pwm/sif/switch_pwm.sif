@@ -1,0 +1,145 @@
+! Switch component (DEV-1457), a PWM switch: transient circuit-coupled 2D
+! magnetodynamics, BDF1, 100 steps per switching period.
+! Circuit: 10 V dc source - stranded coil (1000 turns, explicit 1 ohm,
+! 2.3957829546 H on this mesh) - switch (0.2 Hz, duty 0.4, phase 90 degrees,
+! Ron 0.1 ohm, Roff 1e5 ohm). The phase delays the on-time by a quarter period,
+! so the switch is closed in steps 26 to 65, 126 to 165, and so on; these
+! edges lie on time grid points.
+! Asserted: the coil current after step 165, the end of the second on-time, and
+! after step 166, the first open step, where the current has dropped through Roff.
+! References: ../circuits2D_transient_diode_rectifier/lumped_reference.py, the
+! same circuit with the coil as its inductance.
+Check Keywords "Warn"
+INCLUDE sif/switch_pwm_circuit.definitions
+INCLUDE 1381/mesh.names
+Header 1
+   Mesh DB "." "1381"
+End
+
+$ dt = 1/0.2/100
+
+Simulation 1
+   Max Output Level = 5
+   Coordinate System = Axi symmetric
+   Simulation Type = Transient
+   Timestepping Method = BDF
+   BDF Order = 1
+   Timestep Sizes(2) = $ dt*ones(1,2)
+   Timestep Intervals(2) = 165 1
+End
+Solver 1
+   Exec Solver = Always
+   Equation = Circuits
+   Procedure = "CircuitsAndDynamics" "CircuitsAndDynamics"
+End
+Solver 2
+   Equation = "Mag"
+   Variable = A
+   Procedure = "MagnetoDynamics2D" "MagnetoDynamics2D"
+   NonLinear System Relaxation Factor = 1
+   Export Lagrange Multiplier = Logical True
+   Linear System Solver = Direct
+   Linear System Direct Method = UMFPACK
+End
+Solver 3
+   Exec Solver = Always
+   Equation = Circuits Output
+   Procedure = "CircuitsAndDynamics" "CircuitsOutput"
+End
+Solver 4
+   Exec Solver = After Timestep
+   Exec Intervals(2) = 1 0
+   Equation = "sv closed"
+   Procedure = "SaveData" "SaveScalars"
+   Filename = 1381/dat/switch_pwm_closed.dat
+   Show Norm Name = String "res: i_component(1)"
+End
+Solver 5
+   Exec Solver = After Timestep
+   Exec Intervals(2) = 0 1
+   Equation = "sv open"
+   Procedure = "SaveData" "SaveScalars"
+   Filename = 1381/dat/switch_pwm_open.dat
+   Show Norm Name = String "res: i_component(1)"
+End
+Equation 1
+   Active Solvers(1) = 2
+End
+Equation 2
+   Active Solvers(2) = 1 2
+End
+Material 1
+   Name = iron
+   Electric Conductivity = 0
+   Relative Permeability = 2000
+End
+Material 2
+   Name = air
+   Electric Conductivity = 0
+   Relative Permeability = 1
+End
+Material 3
+   Name = aluminium
+   Relative Permeability = 1
+   Electric Conductivity = 1e7
+End
+Body 1
+   Name = Core
+   Target Bodies(6) = 1 2 3 4 5 6
+   Equation = 1
+   Material = 1
+End
+Body 2
+   Name = air
+   Target Bodies(2) = 9 7
+   Equation = 1
+   Material = 2
+End
+Body 3
+   Name = test 1
+   Target Bodies = 8
+   Equation = 2
+   Material = 3
+End
+Component 1
+   Name = String test inductor
+   Master Bodies = Integer 3
+   Coil Type = String stranded
+   Number of Turns = Real 1000
+   Resistance = Real 1.0
+End
+Component 2
+   Name = String pwm switch
+   Component Type = String Switch
+   Switch Frequency = Real 0.2
+   Switch Duty Cycle = Real 0.4
+   Switch Phase = Real 90
+   Switch On Resistance = Real 0.1
+   Switch Off Resistance = Real 1.0e5
+End
+Body Force 1
+   Name = "Circuit"
+   testsource = Real 10
+End
+Boundary Condition 1
+   Target Boundaries(4) = $ center0 center1 center2 center3
+   A = Real 0
+End
+Boundary Condition 2
+   Target Boundaries(2) = 4 6
+   Name = "Air Gap"
+   Air Gap = logical True
+   Air Gap Length = Real 0.0001
+   Air Gap Relative Permeability = Real 1
+End
+Boundary Condition 3
+   Target Boundaries(7) = 10 13 14 17 18 19 27
+   Infinity BC = Logical True
+End
+
+Solver 2 :: Reference Norm = 18.456546
+Solver 2 :: Reference Norm Tolerance = Real 1E-05
+Solver 4 :: Reference Norm = 5.4239393974
+Solver 4 :: Reference Norm Tolerance = Real 1E-05
+Solver 5 :: Reference Norm = 2.6975967638E-03
+Solver 5 :: Reference Norm Tolerance = Real 1E-05
