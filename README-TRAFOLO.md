@@ -214,6 +214,21 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   Measured in TRAFOLO cases, an impedance-boundary bar next to a closed foil or litz ring: ring R
   and X within 0.006 % of the foil ring alone and of the litz ring with the bar's impedance
   boundary off, the bar within 0.12 % of the bar alone.
+- `CoilSolver` leaves closed solid coils out of `Coil Conductivity Fix` (DEV-1747). The fix evens
+  the current density out, as in foil and litz; a solid conductor carries its current by its own
+  conductivity, and in a closed one the fix biased the circulation the circuit measures: loss
+  1.3 % low on the ring of `circuits_harmonic_massive_closed`, 3.4 % high on the two turns of
+  `circuits_harmonic_massive_multiturn`. A model with such a coil had to switch the fix off for
+  the whole solver, also for its closed foil and litz coils. Now, with `Coil Closed` and
+  `Single Coil Cut`, a component with `Coil Type = massive` gets a constant fixing field and the
+  other coils keep the fix. Limits: without `Single Coil Cut` the fix still runs on the coil and
+  `Circuits_Init` warns, as before; `Coil Anisotropic` still acts on it; where the coil touches
+  another one, the nodes they share mix both fields. Measured in a TRAFOLO model with closed
+  litz, foil and solid windings: R and L of the solid winding equal those without the fix within
+  0.03 % at TRAFOLO's solver tolerances and to 6 digits with tight ones (about 1 % low before);
+  those of litz and foil stay within 0.002 % of the values with the fix. Test:
+  `circuits_harmonic_massive_multiturn`, now with the fix on; no test has a solid coil beside
+  another coil with the fix on.
 - `WPotentialSolver` (`Wsolve`) grows its rotation matrix buffer to the element it saves; on a
   mesh mixing element types (tetrahedra and wedges in a coil) it wrote past the buffer left by the
   last assembled element and corrupted the heap (DEV-1545).

@@ -7355,7 +7355,7 @@ END FUNCTION isComponentName
         LayerEner(2), LayerShare(2)
     INTEGER :: e, n, gp, nmax, nno, nbulk, b, i, m, nPatch(2)
     INTEGER, POINTER :: Indexes(:)
-    LOGICAL :: stat, Found, Parallel, Changed, OneCut
+    LOGICAL :: stat, Found, Parallel, Changed, OneCut, SingleCut
     CHARACTER(*), PARAMETER :: Caller = 'Circuits_Init'
     CHARACTER(*), PARAMETER :: MultName(2) = [ CHARACTER(32) :: &
         'Coil Potential Multiplier', 'Coil Potential Multiplier B' ]
@@ -7421,16 +7421,23 @@ END FUNCTION isComponentName
     ! The identity holds for the conductivity the cut potential was solved with,
     ! and the circulation below reads the material 'Electric Conductivity'. A
     ! CoilSolver that solves with another conductivity biases the measurement:
-    ! 'Coil Conductivity Fix' iterates it towards a uniform current density (about
-    ! half a percent for a solid conductor), unity, another keyword or a tensor
+    ! 'Coil Conductivity Fix' iterates it towards a uniform current density (loss
+    ! 0.9 to 3.4 % off in the solid coils measured), unity, another keyword or a tensor
     ! by an amount that depends on how non-uniform the material is. The CoilSolver
     ! is found by its procedure, as 'Coil Closed' may sit in the Components only.
+    ! With 'Single Coil Cut' it leaves this coil out of the conductivity fix
+    ! (DEV-1747), so the fix is reported only without that key. Before, the fix ran
+    ! on the coil and was always reported. SingleCut reads the input and not OneCut,
+    ! which the CoilSolver does not set on a rank without coil elements.
     DO i = 1, CurrentModel % NumberOfSolvers
       SolverProc = ListGetString(CurrentModel % Solvers(i) % Values, 'Procedure', Found)
       IF (.NOT. Found) CYCLE
       IF (INDEX(SolverProc, 'CoilSolver') == 0 .AND. INDEX(SolverProc, 'coilsolver') == 0) CYCLE
       CondOption = ' '
-      IF (ListGetLogical(CurrentModel % Solvers(i) % Values, 'Coil Conductivity Fix', Found)) &
+      SingleCut = ListGetLogical(CurrentModel % Solvers(i) % Values, 'Single Coil Cut', Found) .OR. &
+          ListGetLogicalAnyComponent(CurrentModel, 'Single Coil Cut')
+      IF (.NOT. SingleCut .AND. &
+          ListGetLogical(CurrentModel % Solvers(i) % Values, 'Coil Conductivity Fix', Found)) &
           CondOption = '"Coil Conductivity Fix"'
       IF (ListGetLogical(CurrentModel % Solvers(i) % Values, 'Use Unity Conductivity', Found)) &
           CondOption = '"Use Unity Conductivity"'
