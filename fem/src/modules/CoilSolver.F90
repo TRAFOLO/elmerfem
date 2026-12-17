@@ -34,6 +34,32 @@
 ! *****************************************************************************/
 
 
+!------------------------------------------------------------------------------
+!> The coil types CoilSolver gives the conductivity fix when the SIF does not say.
+!------------------------------------------------------------------------------
+MODULE CoilSolverUtils
+
+  IMPLICIT NONE
+
+CONTAINS
+
+  !> The turns of a litz or foil coil are in series and carry the same current, so its
+  !> current density is even, as the fix makes it. A solid conductor carries its current
+  !> by its own conductivity.
+  FUNCTION CoilHasEvenCurrent( CoilType ) RESULT( Even )
+    CHARACTER(*), INTENT(IN) :: CoilType
+    LOGICAL :: Even
+
+    SELECT CASE( CoilType )
+    CASE( 'stranded','foil winding','foil sheet','flat wire' )
+      Even = .TRUE.
+    CASE DEFAULT
+      Even = .FALSE.
+    END SELECT
+  END FUNCTION CoilHasEvenCurrent
+
+END MODULE CoilSolverUtils
+
 
 !------------------------------------------------------------------------------
 !> Subroutine that helps to give current sources for closed coils. Normally there
@@ -54,6 +80,7 @@
 SUBROUTINE CoilSolver_init( Model,Solver,dt,TransientSimulation )
 !------------------------------------------------------------------------------
   USE DefUtils
+  USE CoilSolverUtils
 
   IMPLICIT NONE
 !------------------------------------------------------------------------------
@@ -66,7 +93,7 @@ SUBROUTINE CoilSolver_init( Model,Solver,dt,TransientSimulation )
 !------------------------------------------------------------------------------
   TYPE(ValueList_t), POINTER :: Params, BC
   INTEGER :: dim, i
-  LOGICAL :: Found, CalcCurr, CalculateElemental, CalculateNodal
+  LOGICAL :: Found, CalcCurr, CalculateElemental, CalculateNodal, FixConductivity
   INTEGER, POINTER :: ElBCs(:)
 
   dim = CoordinateSystemDimension()
@@ -81,7 +108,21 @@ SUBROUTINE CoilSolver_init( Model,Solver,dt,TransientSimulation )
   CALL ListAddString( Params,NextFreeKeyword('Exported Variable',Params),&
       'CoilPot')
 
-  IF( GetLogical( Params,'Coil Conductivity Fix', Found ) ) THEN
+  ! Why: the right setting follows from the coil types, so a SIF need not state it
+  ! (DEV-1747). Before: without the key the fix was off for every coil, and litz and foil
+  ! needed "Coil Conductivity Fix = True". Now they get the fix without the key, and other
+  ! coils do not; a given key acts as before. Limits: only a coil with a Component that
+  ! states its "Coil Type" gets the fix this way.
+  FixConductivity = GetLogical( Params,'Coil Conductivity Fix', Found )
+  IF( .NOT. Found ) THEN
+    DO i=1,Model % NumberOfComponents
+      IF( CoilHasEvenCurrent( ListGetString( Model % Components(i) % Values,'Coil Type',Found ) ) ) &
+          FixConductivity = .TRUE.
+    END DO
+    IF( FixConductivity ) CALL ListAddLogical( Params,'Coil Conductivity Fix By Type',.TRUE. )
+  END IF
+
+  IF( FixConductivity ) THEN
     CALL ListAddString( Params,NextFreeKeyword('Exported Variable',Params),&
         'CoilFix')
   END IF
@@ -170,6 +211,7 @@ END SUBROUTINE CoilSolver_init
 SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
 !------------------------------------------------------------------------------
   USE DefUtils
+  USE CoilSolverUtils
 
   IMPLICIT NONE
 !------------------------------------------------------------------------------
@@ -196,9 +238,11 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
   REAL(KIND=dp), ALLOCATABLE :: DesiredCoilCurrent(:), DesiredCurrentDensity(:),&
       CoilHelicity(:),CoilNormals(:,:)
   LOGICAL :: Found, CoilClosed, CoilAnisotropic, UseDistance, FixConductivity, &
-      FitCoil, SelectNodes, CalcCurr, UseUnityCond, ThisIsCoil
+      FitCoil, SelectNodes, CalcCurr, UseUnityCond, ThisIsCoil, FixByType
   LOGICAL, ALLOCATABLE :: GotCurr(:), GotDens(:), NormalizeCoil(:), CoilBodies(:)
-  INTEGER, ALLOCATABLE :: SolidComp(:)
+  ! What the conductivity fix acts on, by coil and by body, and the dofs it leaves alone.
+  LOGICAL, ALLOCATABLE :: FixCoil(:), FixBody(:), KeepDof(:)
+  REAL(KIND=dp) :: FixGrad
   REAL(KIND=dp) :: CoilCenter(3), CoilNormal(3), CoilTangent1(3), CoilTangent2(3), &
       MinCurr(3),MaxCurr(3),TmpCurr(3)
   REAL(KIND=dp) :: CutDirA(3), CutNormalA(3), CutDirB(3), CutNormalB(3), SelectDir(3)
@@ -206,7 +250,7 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
   LOGICAL :: TangentGiven
   INTEGER, ALLOCATABLE :: CoilIndex(:)
   INTEGER, ALLOCATABLE :: CoilCompInd(:)
-  CHARACTER(LEN=MAX_NAME_LEN) :: CondName, EqName
+  CHARACTER(LEN=MAX_NAME_LEN) :: CondName, EqName, CoilType
   LOGICAL :: OneCut, TestCut
   CHARACTER(*), PARAMETER :: Caller = 'CoilSolver'
 
@@ -233,6 +277,9 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
   ! The following definiotions are same for all coils, even IF there would be many
   !--------------------------------------------------------------------------------
   FixConductivity = GetLogical( Params,'Coil Conductivity Fix', Found )
+  ! CoilSolver_init sets this one when the SIF does not give the key above.
+  FixByType = GetLogical( Params,'Coil Conductivity Fix By Type', Found )
+  IF( FixByType ) FixConductivity = .TRUE.
 
   CoilAnisotropic = GetLogical( Params,'Coil Anisotropic', Found )
 
@@ -288,11 +335,9 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
     CALL Fatal(Caller,'CoilPot not associated!')
   END IF
 
-  ALLOCATE(CoilBodies(Model % NumberOfBodies), SolidComp(Model % NumberOfBodies))
+  ALLOCATE(CoilBodies(Model % NumberOfBodies), FixBody(Model % NumberOfBodies))
   CoilBodies = .FALSE.
-  ! The Component of the closed solid coil a body belongs to; 0 for any other body, and
-  ! for all bodies without "Single Coil Cut".
-  SolidComp = 0
+  FixBody = .FALSE.
 
   TestCut = .FALSE.
   OneCut = .FALSE.
@@ -338,7 +383,9 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
   MaxNoCoils = MAX( 1, Model % NumberOfComponents )
   ALLOCATE( DesiredCoilCurrent( MaxNoCoils ), DesiredCurrentDensity(MaxNoCoils), &
       GotCurr( MaxNoCoils ), GotDens( MaxNoCoils), NormalizeCoil(MaxNoCoils), &
-      CoilHelicity(MaxNoCoils),CoilNormals(MaxNoCoils,3),CoilCompInd(MaxNoCoils))
+      CoilHelicity(MaxNoCoils),CoilNormals(MaxNoCoils,3),CoilCompInd(MaxNoCoils), &
+      FixCoil(MaxNoCoils))
+  FixCoil = .FALSE.
   ! 0 marks a coil defined by the Solver section rather than by a Component.
   CoilCompInd = 0
   DesiredCoilCurrent = 0.0_dp
@@ -402,12 +449,13 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
       ! while a solid conductor carries its current by its own conductivity; in a closed
       ! solid coil it biased the circulation the circuit measures (DEV-1747). Before: the
       ! fix ran on every coil, so a model with such a coil had to switch it off for all
-      ! its coils. Limits: needs "Single Coil Cut", and a Component with "Coil Type =
-      ! massive"; "Coil Anisotropic" still acts on the coil.
-      IF( OneCut .AND. ListGetString( CoilList,'Coil Type',Found ) == 'massive' ) THEN
-        SolidComp(TargetBodies) = i
-        IF( FixConductivity ) CALL Info(Caller,'No conductivity fix for the closed solid '//&
-            'coil in Component: '//I2S(i),Level=5)
+      ! its coils. Limits: if the SIF gives the key, only a closed coil with "Single Coil
+      ! Cut" and "Coil Type = massive" is left out.
+      CoilType = ListGetString( CoilList,'Coil Type',Found )
+      IF( FixByType ) THEN
+        FixCoil(NoCoils) = CoilHasEvenCurrent( CoilType )
+      ELSE
+        FixCoil(NoCoils) = FixConductivity .AND. .NOT. ( OneCut .AND. CoilType == 'massive' )
       END IF
 
       IF( CoilClosed ) THEN
@@ -434,6 +482,8 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
 
       NoCoils = 1
       CoilList => Params
+      ! The coil of the Solver section has no "Coil Type", so only the key gives it the fix.
+      FixCoil(NoCoils) = FixConductivity .AND. .NOT. FixByType
       IF( CoilClosed ) THEN
         CALL DefineCoilCenter( CoilCenter, Params )
         CALL DefineCoilParameters( CoilNormal, CoilTangent1, CoilTangent2, &
@@ -492,9 +542,31 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
     END IF
 
     CoilHelicity(NoCoils) = ListGetCReal( CoilList,'Coil Helicity',Found )
+
+    IF( CoilCompInd(NoCoils) > 0 ) THEN
+      FixBody(TargetBodies) = FixCoil(NoCoils)
+      IF( FixConductivity .AND. .NOT. FixCoil(NoCoils) ) CALL Info(Caller,&
+          'No conductivity fix for the coil in Component: '//I2S(i),Level=5)
+    ELSE
+      FixBody = FixCoil(NoCoils)
+    END IF
   END DO
 
   CALL Info(Caller,'Coil system consists of '//I2S(NoCoils)//' coils',Level=7)
+
+  FixConductivity = ANY( FixCoil )
+  IF( .NOT. FixConductivity ) MaxNonlinIter = 1
+
+  ! A coil left out of the fix keeps the result of the first pass to the last digit, also
+  ! the scale of "CoilPot", which a SIF may use as the voltage of the coil. A node that
+  ! coils share belongs to the last of them, as in ScalePotential.
+  ALLOCATE( KeepDof(SIZE(PotVarA % Values)) )
+  KeepDof = .FALSE.
+  DO i=1,SIZE(CoilIndex)
+    IF( CoilIndex(i) == 0 ) CYCLE
+    j = PotVarA % Perm(i)
+    IF( j > 0 ) KeepDof(j) = .NOT. FixCoil(CoilIndex(i))
+  END DO
 
   ! Count the fixing nodes just for information
   Set => SetA
@@ -532,6 +604,9 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
 
 
     CALL Info(Caller,'Computing the dummy potential field')
+
+    ! ScalePotential sets this from the coils the fix acts on, for the next pass.
+    FixGrad = 0.0_dp
 
     ! For closed coils the solution is computed in two parts
     DO Part = 1,CoilParts
@@ -590,12 +665,20 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
       !--------------------------------------
       Norm = DefaultSolve()
 
-      PotVar % Values = SolVar % Values
+      IF( iter == 1 ) THEN
+        PotVar % Values = SolVar % Values
+      ELSE
+        WHERE( .NOT. KeepDof ) PotVar % Values = SolVar % Values
+      END IF
 
       CALL ScalePotential()
 
     END DO
   END DO
+
+  IF( FixConductivity ) THEN
+    WHERE( KeepDof ) FixVar % Values = 1.0_dp
+  END IF
 
 
   ! Compute the current
@@ -1918,7 +2001,7 @@ CONTAINS
       CondAtIp = 1.0_dp
       IF( iter > 1 ) THEN
         FixAtIp = SUM( Basis(1:n) * NodalFix(1:n) )
-        IF( CoilAnisotropic ) THEN
+        IF( CoilAnisotropic .AND. FixBody(Element % BodyId) ) THEN
           DO i=1,3
             GradAtIP(i) = SUM( dBasisdx(1:n,i) * NodalPot(1:n) )
           END DO
@@ -1989,8 +2072,8 @@ CONTAINS
 !------------------------------------------------------------------------------
     REAL(KIND=dp) :: diff_coeff(n), AbsGradAtIp, Weight, Dreg, AbsCondAtIp
     REAL(KIND=dp) :: Basis(nd),dBasisdx(nd,3),DetJ,LoadAtIP,GradAtIp(3),DistGradAtIp(3)
-    REAL(KIND=dp) :: STIFF(nd,nd), FORCE(nd),NodalPot(nd),NodalDist(nd),SolidGrad
-    LOGICAL :: Stat,Found,Solid
+    REAL(KIND=dp) :: STIFF(nd,nd), FORCE(nd),NodalPot(nd),NodalDist(nd)
+    LOGICAL :: Stat,Found
     INTEGER :: i,t,p,q
     TYPE(GaussIntegrationPoints_t) :: IP
 
@@ -2018,14 +2101,6 @@ CONTAINS
 
     diff_coeff(1:n) = GetReal(Params,'CFix Diffusion',Found)
 
-    ! A closed solid coil gets a constant field and so keeps its own conductivity. Any
-    ! constant does; this one is of the order of the field in the other coils, because
-    ! with a field of one the linear solve they share converged less in the solid coil.
-    i = SolidComp(Element % BodyId)
-    Solid = ( i > 0 )
-    IF( Solid ) SolidGrad = ABS( ListGetConstReal( Model % Components(i) % Values, &
-        'Coil Potential Multiplier',UnfoundFatal=.TRUE. ) )
-
     !Numerical integration:
     !----------------------
     IP = GaussPoints( Element )
@@ -2051,7 +2126,10 @@ CONTAINS
       END IF
 
       AbsGradAtIp = SQRT( SUM( GradAtIp**2) )
-      IF( Solid ) AbsGradAtIp = SolidGrad
+      ! A coil left out of the fix gets a constant field here. Its value does not matter for
+      ! the coil, which keeps the first pass; one of the order of the field in the other
+      ! coils keeps the linear solves they share well scaled.
+      IF( .NOT. FixBody(Element % BodyId) ) AbsGradAtIp = FixGrad
 
       Dreg = SUM( Basis(1:nd) * Diff_Coeff(1:nd) )
 
@@ -2147,7 +2225,7 @@ CONTAINS
       CondAtIp = 1.0_dp
       IF( FixConductivity ) THEN
         FixAtIp = SUM( Basis(1:n) * NodalFix(1:n) )
-        IF( CoilAnisotropic ) THEN
+        IF( CoilAnisotropic .AND. FixBody(Element % BodyId) ) THEN
           AbsGradAtIp = SQRT( SUM( GradAtIp ** 2 ) )
           CondAtIp = ABS( GradAtIp ) / AbsGradAtIp
         END IF
@@ -2327,7 +2405,7 @@ CONTAINS
 !-----------------------------------------------------------------------------
   SUBROUTINE ScalePotential()
 
-    REAL(KIND=dp) :: InitialCurrent,possum, negsum, sumerr
+    REAL(KIND=dp) :: InitialCurrent,WantedCurrent,possum, negsum, sumerr
     INTEGER :: i,j,k,Coil,nsize,posi,negi, sgn
     LOGICAL :: DoIt, Fail
     CHARACTER(LEN=MAX_NAME_LEN) :: MultName
@@ -2338,6 +2416,9 @@ CONTAINS
     Fail = .FALSE.
 
     DO Coil = 1, NoCoils
+      ! A coil left out of the fix has the potential and the multiplier of the first pass.
+      IF( iter > 1 .AND. .NOT. FixCoil(Coil) ) CYCLE
+
       IF( NoCoils > 1 ) THEN
         CALL Info(Caller,'Scaling coil number: '//I2S(Coil))
       END IF
@@ -2425,10 +2506,21 @@ CONTAINS
 
       ! Scale the potential such that the current is as desired
       ! The current scales linearly with the potential.
-      Coeff = DesiredCoilCurrent(Coil) / InitialCurrent
+      ! Why: the passes before the last only give the next one its fixing field, so there a
+      ! coil gets one ampere. Before: it got its own current, and the field goes with one
+      ! over that. As all coils share one linear system, a coil with a current close to zero,
+      ! such as a sine at its zero crossing, spoiled the currents of the others, and one
+      ! without current stopped the run (DEV-1747). Limits: in coils with the fix "CoilPot"
+      ! now goes with the current, where it went with a higher power of it; with one ampere
+      ! it is as before.
+      WantedCurrent = DesiredCoilCurrent(Coil)
+      IF( iter < MaxNonlinIter .AND. FixCoil(Coil) ) WantedCurrent = 1.0_dp
+      Coeff = WantedCurrent / InitialCurrent
 
       WRITE( Message,'(A,ES12.4)') 'Coil potential multiplier:',Coeff
       CALL Info(Caller,Message,Level=5)
+
+      IF( FixCoil(Coil) ) FixGrad = MAX( FixGrad, ABS( Coeff ) )
 
       ! Closed-coil circuit components use this potential as a direction
       ! field of unit circulation, so they have to be able to undo this scaling.

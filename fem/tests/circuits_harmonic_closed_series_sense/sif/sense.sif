@@ -4,10 +4,13 @@
 ! current ("Coil Use W Vector"), ring 2 a solid ring, a massive component with
 ! "Coil Closed". Both must carry the circuit current the same way round, so the
 ! reactive voltage of the solid ring is omega*(L2 + M), M the mutual inductance
-! to the 10 turns. CheckSense compares Im(v_component(2)) signed: 3.60e-5 V
+! to the 10 turns. CheckSense compares Im(v_component(2)) signed: 3.61e-5 V
 ! when both run the same way; run against each other it is omega*(L2 - M), of
-! the opposite sign. On this mesh L2 = 42.7 nH and M = 71.9 nH (7.2 nH per
+! the opposite sign. On this mesh L2 = 42.7 nH and M = 72.1 nH (7.2 nH per
 ! turn), against thin-ring estimates of about 45 nH and 78 nH.
+! The CoilSolver section has no "Coil Conductivity Fix": the solver evens out the
+! current of ring 1 by its coil type and leaves ring 2 alone (DEV-1747). Without the
+! fix on ring 1 the voltage is 0.2 % lower and both checks fail.
 ! Mesh: the rings of mgdyn_steady_coils, coarser (rings.grd).
 Check Keywords "Warn"
 INCLUDE sif/sense-circuits.definitions
@@ -90,7 +93,7 @@ Solver 6  !---- signed check of Im(v_component(2))
    Exec Solver = After timestep
    Equation = "Check sense"
    Procedure = "CheckSense" "CheckSense"
-   Reference Im V2 = Real 3.599346205E-05
+   Reference Im V2 = Real 3.606485160E-05
    Reference Tolerance = Real 1E-4
 End
 Equation 1
@@ -168,5 +171,5 @@ Boundary Condition 1  !---- outer
    A im {e} = Real 0
 End
 ! The norm compares magnitudes; CheckSense (Solver 6) adds the sign.
-Solver 5 :: Reference Norm = Real 3.59934620E-05
+Solver 5 :: Reference Norm = Real 3.60648516E-05
 Solver 5 :: Reference Norm Tolerance = Real 1E-4
