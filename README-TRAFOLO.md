@@ -255,9 +255,9 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   run at one ampere in each coil with the fix. Limits: in these coils `CoilPot` and its multiplier
   go with the current, before with its square (its cube with `Coil Anisotropic`), so with a
   current other than one ampere their values change; the current density and the circuits do not.
-  Measured on four coils through two zero crossings of one of them, at linear tolerances down to
-  1e-8: the current density of the others stays within 0.002 %, against up to 400 % off before
-  with `True`. Test: `CoilSolverSolidLitz`, where one ring carries 1e-15 A.
+  Measured on four coils through two zero crossings of one of them, with a linear tolerance of
+  1e-8 or tighter: the current density of the others stays within 0.002 %, against up to 400 % off
+  before with `True`. Test: `CoilSolverSolidLitz`, where one ring carries 1e-15 A.
 - `WPotentialSolver` (`Wsolve`) grows its rotation matrix buffer to the element it saves; on a
   mesh mixing element types (tetrahedra and wedges in a coil) it wrote past the buffer left by the
   last assembled element and corrupted the heap (DEV-1545).
