@@ -198,6 +198,7 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
   LOGICAL :: Found, CoilClosed, CoilAnisotropic, UseDistance, FixConductivity, &
       FitCoil, SelectNodes, CalcCurr, UseUnityCond, ThisIsCoil
   LOGICAL, ALLOCATABLE :: GotCurr(:), GotDens(:), NormalizeCoil(:), CoilBodies(:)
+  INTEGER, ALLOCATABLE :: SolidComp(:)
   REAL(KIND=dp) :: CoilCenter(3), CoilNormal(3), CoilTangent1(3), CoilTangent2(3), &
       MinCurr(3),MaxCurr(3),TmpCurr(3)
   REAL(KIND=dp) :: CutDirA(3), CutNormalA(3), CutDirB(3), CutNormalB(3), SelectDir(3)
@@ -287,8 +288,11 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
     CALL Fatal(Caller,'CoilPot not associated!')
   END IF
 
-  ALLOCATE(CoilBodies(Model % NumberOfBodies))
+  ALLOCATE(CoilBodies(Model % NumberOfBodies), SolidComp(Model % NumberOfBodies))
   CoilBodies = .FALSE.
+  ! The Component of the closed solid coil a body belongs to; 0 for any other body, and
+  ! for all bodies without "Single Coil Cut".
+  SolidComp = 0
 
   TestCut = .FALSE.
   OneCut = .FALSE.
@@ -393,6 +397,18 @@ SUBROUTINE CoilSolver( Model,Solver,dt,TransientSimulation )
         CYCLE
       END IF
       CoilCompInd(NoCoils) = i
+
+      ! Why: the conductivity fix evens the current density out, as in foil and litz,
+      ! while a solid conductor carries its current by its own conductivity; in a closed
+      ! solid coil it biased the circulation the circuit measures (DEV-1747). Before: the
+      ! fix ran on every coil, so a model with such a coil had to switch it off for all
+      ! its coils. Limits: needs "Single Coil Cut", and a Component with "Coil Type =
+      ! massive"; "Coil Anisotropic" still acts on the coil.
+      IF( OneCut .AND. ListGetString( CoilList,'Coil Type',Found ) == 'massive' ) THEN
+        SolidComp(TargetBodies) = i
+        IF( FixConductivity ) CALL Info(Caller,'No conductivity fix for the closed solid '//&
+            'coil in Component: '//I2S(i),Level=5)
+      END IF
 
       IF( CoilClosed ) THEN
         SelectNodes = .TRUE.
@@ -1973,8 +1989,8 @@ CONTAINS
 !------------------------------------------------------------------------------
     REAL(KIND=dp) :: diff_coeff(n), AbsGradAtIp, Weight, Dreg, AbsCondAtIp
     REAL(KIND=dp) :: Basis(nd),dBasisdx(nd,3),DetJ,LoadAtIP,GradAtIp(3),DistGradAtIp(3)
-    REAL(KIND=dp) :: STIFF(nd,nd), FORCE(nd),NodalPot(nd),NodalDist(nd)
-    LOGICAL :: Stat,Found
+    REAL(KIND=dp) :: STIFF(nd,nd), FORCE(nd),NodalPot(nd),NodalDist(nd),SolidGrad
+    LOGICAL :: Stat,Found,Solid
     INTEGER :: i,t,p,q
     TYPE(GaussIntegrationPoints_t) :: IP
 
@@ -2002,6 +2018,14 @@ CONTAINS
 
     diff_coeff(1:n) = GetReal(Params,'CFix Diffusion',Found)
 
+    ! A closed solid coil gets a constant field and so keeps its own conductivity. Any
+    ! constant does; this one is of the order of the field in the other coils, because
+    ! with a field of one the linear solve they share converged less in the solid coil.
+    i = SolidComp(Element % BodyId)
+    Solid = ( i > 0 )
+    IF( Solid ) SolidGrad = ABS( ListGetConstReal( Model % Components(i) % Values, &
+        'Coil Potential Multiplier',UnfoundFatal=.TRUE. ) )
+
     !Numerical integration:
     !----------------------
     IP = GaussPoints( Element )
@@ -2027,6 +2051,7 @@ CONTAINS
       END IF
 
       AbsGradAtIp = SQRT( SUM( GradAtIp**2) )
+      IF( Solid ) AbsGradAtIp = SolidGrad
 
       Dreg = SUM( Basis(1:nd) * Diff_Coeff(1:nd) )
 

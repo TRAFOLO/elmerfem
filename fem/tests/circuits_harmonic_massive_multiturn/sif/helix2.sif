@@ -8,6 +8,8 @@
 ! the run stops on the one crossing check of a closed massive coil.
 ! "Number of Turns" is not given: it does not enter the normalization of a coil
 ! that is cut once.
+! "Coil Conductivity Fix" is on, and the CoilSolver must leave this solid coil out
+! of it (DEV-1747): applied to the coil, it raises the norm by 3.4 %.
 ! Reference: a StatCurrentSolver DC solve of the same conductor with a 0.1 mm
 ! gap in the lower stub gives R_dc = 7.187522E-04 Ohm. The source current is
 ! sqrt(2) A of amplitude, so "res: eddy current power" is I_rms^2 R = R at 50 Hz,
@@ -53,6 +55,7 @@ Solver 1  !---- CoilSolver, CoilSolver
    Coil Closed = Logical True
    Narrow Interface = Logical True
    Single Coil Cut = Logical True
+   Coil Conductivity Fix = Logical True
 End
 Solver 2  !---- CircuitsAndDynamics, CircuitsAndDynamicsHarmonic
    Exec Solver = Always
