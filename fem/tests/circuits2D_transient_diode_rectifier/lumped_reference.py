@@ -7,11 +7,13 @@ from __future__ import annotations
 import itertools
 import math
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 
 L_COIL = 2.3957829546  # H, the 1000 turn coil on the 1381 mesh
 BREAKDOWN, BLOCKING, CONDUCTING = -1, 0, 1
+EDGE_SHIFT = 1.0e-6  # periods, as in the solver: an edge in a step's middle rounds one way
 
 
 @dataclass
@@ -42,9 +44,8 @@ class Diode:
 
 @dataclass
 class Net:
-    """Branches (kind, a, b, value): current I from node a to node b, V = pot(a) - pot(b).
-    'V' source value(t), 'R' resistor, 'L' the coil and its resistance, 'D' a Diode.
-    Node 0 is ground."""
+    """Branches (kind, a, b, value), I from node a to node b, V = pot(a) - pot(b), 0 is ground:
+    'V' source value(t), 'R' resistance or r(t, dt), 'L' the coil's resistance, 'D' a Diode."""
     nodes: int
     branches: list[tuple[str, int, int, object]]
 
@@ -61,7 +62,7 @@ class Net:
             if kind == 'V':
                 rhs[row] = val(t)
             elif kind == 'R':
-                m[row, row] = -val
+                m[row, row] = -(val(t, dt) if callable(val) else val)
             elif kind == 'L':
                 m[row, row], rhs[row] = -(val + L_COIL / dt), -L_COIL / dt * iold[k]
             else:
@@ -89,6 +90,11 @@ class Net:
         return out
 
 
+def switch(f: float, duty: float, phase: float, ron: float = 0.1, roff: float = 1.0e5) -> Callable:
+    """r(t, dt): closed while the middle of the step lies in the on-time."""
+    return lambda t, dt: ron if ((t - dt / 2) * f - phase / 360 + EDGE_SHIFT) % 1.0 < duty else roff
+
+
 def report(test: str, out: list[np.ndarray], step: int, branch: int, what: str) -> float:
     value = out[step - 1][branch, ['current', 'voltage'].index(what)]
     print(f'{test:16s} step {step:4d}  {what} of branch {branch}  {value: .10e}')
@@ -108,10 +114,18 @@ if __name__ == '__main__':
     out = rectifier(Diode(vz=5.0)).run(0.05, 75)
     for step, what in ((30, 'current'), (75, 'current'), (75, 'voltage')):
         report('zener_clamp', out, step, 2, what)
-
     z = Diode(vz=5.0)
     out = Net(3, [('V', 1, 0, lambda t: 100.0 if t < 1.5 else -100.0), ('R', 1, 2, 1.0),
                   ('D', 2, 0, z)]).run(1.0, 2)
     for step, want in ((1, (100.0 - z.line(CONDUCTING)[1]) / (1.0 + z.ron)),
                        (2, -(100.0 + z.line(BREAKDOWN)[1]) / (1.0 + z.ron))):
         assert abs(report('zener_reversal', out, step, 2, 'current') / want - 1.0) < 1e-12
+
+    dc = lambda t: 10.0
+    out = Net(3, [('V', 1, 0, dc), ('L', 1, 2, 1.0), ('R', 2, 0, switch(0.2, 0.4, 90.0))]).run(0.05, 166)
+    for step in (165, 166):
+        report('switch_pwm', out, step, 1, 'current')
+    buck = [('V', 1, 0, dc), ('R', 1, 2, switch(0.2, 0.4, 0.0)), ('L', 2, 0, 1.0), ('D', 0, 2, Diode())]
+    out = Net(3, buck).run(0.1, 150)
+    for step in (120, 150):
+        report('buck', out, step, 2, 'current')
