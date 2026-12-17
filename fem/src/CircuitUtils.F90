@@ -7425,10 +7425,12 @@ END FUNCTION isComponentName
     ! 0.9 to 3.4 % off in the solid coils measured), unity, another keyword or a tensor
     ! by an amount that depends on how non-uniform the material is. The CoilSolver
     ! is found by its procedure, as 'Coil Closed' may sit in the Components only.
-    ! With 'Single Coil Cut' it leaves this coil out of the conductivity fix
-    ! (DEV-1747), so the fix is reported only without that key. Before, the fix ran
-    ! on the coil and was always reported. SingleCut reads the input and not OneCut,
-    ! which the CoilSolver does not set on a rank without coil elements.
+    ! With 'Single Coil Cut', or when the SIF does not give the key of the fix, it
+    ! leaves this coil out of the conductivity fix (DEV-1747), so the fix and 'Coil
+    ! Anisotropic', which acts only with it, are reported only for a given key without
+    ! 'Single Coil Cut'. Before, the fix ran on the coil and both were always reported.
+    ! SingleCut reads the input and not OneCut, which the CoilSolver does not set on a
+    ! rank without coil elements.
     DO i = 1, CurrentModel % NumberOfSolvers
       SolverProc = ListGetString(CurrentModel % Solvers(i) % Values, 'Procedure', Found)
       IF (.NOT. Found) CYCLE
@@ -7437,12 +7439,13 @@ END FUNCTION isComponentName
       SingleCut = ListGetLogical(CurrentModel % Solvers(i) % Values, 'Single Coil Cut', Found) .OR. &
           ListGetLogicalAnyComponent(CurrentModel, 'Single Coil Cut')
       IF (.NOT. SingleCut .AND. &
-          ListGetLogical(CurrentModel % Solvers(i) % Values, 'Coil Conductivity Fix', Found)) &
-          CondOption = '"Coil Conductivity Fix"'
+          ListGetLogical(CurrentModel % Solvers(i) % Values, 'Coil Conductivity Fix', Found)) THEN
+        CondOption = '"Coil Conductivity Fix"'
+        IF (ListGetLogical(CurrentModel % Solvers(i) % Values, 'Coil Anisotropic', Found)) &
+            CondOption = '"Coil Anisotropic"'
+      END IF
       IF (ListGetLogical(CurrentModel % Solvers(i) % Values, 'Use Unity Conductivity', Found)) &
           CondOption = '"Use Unity Conductivity"'
-      IF (ListGetLogical(CurrentModel % Solvers(i) % Values, 'Coil Anisotropic', Found)) &
-          CondOption = '"Coil Anisotropic"'
       SolverProc = ListGetString(CurrentModel % Solvers(i) % Values, 'Electric Conductivity Name', Found)
       IF (Found .AND. SolverProc /= 'Electric Conductivity' .AND. SolverProc /= 'electric conductivity') &
           CondOption = '"Electric Conductivity Name"'

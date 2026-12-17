@@ -220,15 +220,44 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   1.3 % low on the ring of `circuits_harmonic_massive_closed`, 3.4 % high on the two turns of
   `circuits_harmonic_massive_multiturn`. A model with such a coil had to switch the fix off for
   the whole solver, also for its closed foil and litz coils. Now, with `Coil Closed` and
-  `Single Coil Cut`, a component with `Coil Type = massive` gets a constant fixing field and the
-  other coils keep the fix. Limits: without `Single Coil Cut` the fix still runs on the coil and
-  `Circuits_Init` warns, as before; `Coil Anisotropic` still acts on it; where the coil touches
-  another one, the nodes they share mix both fields. Measured in a TRAFOLO model with closed
-  litz, foil and solid windings: R and L of the solid winding equal those without the fix within
-  0.03 % at TRAFOLO's solver tolerances and to 6 digits with tight ones (about 1 % low before);
-  those of litz and foil stay within 0.002 % of the values with the fix. Test:
-  `circuits_harmonic_massive_multiturn`, now with the fix on; no test has a solid coil beside
-  another coil with the fix on.
+  `Single Coil Cut`, a component with `Coil Type = massive` keeps the result of the solver's first
+  pass, which is without the fix, and the other coils keep the fix. Limits: with the key at `True`
+  and no `Single Coil Cut` the fix still runs on it and `Circuits_Init` warns. Measured in a
+  TRAFOLO model with closed litz, foil and solid windings: R and L of the solid winding equal those
+  without the fix within 0.03 % at TRAFOLO's solver tolerances and to 6 digits with tight ones
+  (about 1 % low before); those of litz and foil stay within 0.005 % of the values with the fix.
+  Tests: `circuits_harmonic_massive_multiturn`, now with the fix on, and those of the next entry
+  for a solid ring beside a litz one.
+- `CoilSolver` sets the conductivity fix by coil type when the SIF has no `Coil Conductivity Fix`
+  (DEV-1747). Without the key the fix was off for every coil, so a SIF with litz or foil had to
+  state `True`, and one that did not ran with the current of a solid conductor and no message.
+  Now a coil whose component has `Coil Type` stranded, foil winding, foil sheet or flat wire gets
+  the fix. Any other coil, closed or open, with or without `Single Coil Cut`, keeps the first pass
+  to the last digit, also the scale of its `CoilPot`, which a SIF may use as a voltage. Limits: a
+  coil of the Solver section has no coil type and still needs the key; a SIF without the key
+  changes its results, to those with `True`, and `Coil Anisotropic` then acts in it as well; coils
+  that share nodes get a wrong current density, as before, with the fix and without it, since a
+  node holds one potential. Measured on two rings 0.25 mm apart: the current density of the litz
+  ring is within 0.02 % of the exact one, against up to 9 % off before, and that of the solid ring
+  within 0.03 %, as before. In `circuits_harmonic_closed_series_sense` the change is 0.3 % in R and
+  0.4 % in the reactive voltage of the litz ring, and 0.2 % in that of the solid ring beside it:
+  the mutual inductance rises by 0.23 nH, against 0.25 nH from coaxial filaments. In
+  `circuits_harmonic_foilsheet_closed` it is 0.01 % of the loss. In the TRAFOLO model above, with
+  the key left out, R and L of all windings are within 0.01 % of those with `True`. Tests:
+  `CoilSolverSolidLitz` (new); `circuits_harmonic_foilsheet_closed`, now without the key and with
+  its old reference values; `circuits_harmonic_closed_series_sense`, which never had the key, with
+  new ones; `circuits_transient_stranded_full_coil`, now with `False` and its old ones.
+- The conductivity fix of `CoilSolver` no longer depends on the coil currents (DEV-1747), with the
+  key or without it. The fixing field goes with one over the current of the pass before, and all
+  coils share one linear system. So with `Coil Conductivity Fix = True` a coil with a round-off
+  current, such as a sine at its zero crossing, left the other coils with a wrong current density
+  and exit code 0, and one with exactly no current stopped the run. Now the passes before the last
+  run at one ampere in each coil with the fix. Limits: in these coils `CoilPot` and its multiplier
+  go with the current, before with its square (its cube with `Coil Anisotropic`), so with a
+  current other than one ampere their values change; the current density and the circuits do not.
+  Measured on four coils through two zero crossings of one of them, at linear tolerances down to
+  1e-8: the current density of the others stays within 0.002 %, against up to 400 % off before
+  with `True`. Test: `CoilSolverSolidLitz`, where one ring carries 1e-15 A.
 - `WPotentialSolver` (`Wsolve`) grows its rotation matrix buffer to the element it saves; on a
   mesh mixing element types (tetrahedra and wedges in a coil) it wrote past the buffer left by the
   last assembled element and corrupted the heap (DEV-1545).

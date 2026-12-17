@@ -87,7 +87,8 @@ Solver 4  !---- CoilSolver, CoilSolver
    Save Coil Set = Logical True
    Save Coil Index = Logical True
    Calculate Elemental Fields = Logical True
-   Coil Conductivity Fix = Logical True
+   ! No "Coil Conductivity Fix": the CoilSolver applies it to a foil coil by itself
+   ! (DEV-1747). The reference values are from before, with the key set to True.
 End
 Solver 5  !---- CircuitsAndDynamics, CircuitsAndDynamicsHarmonic
    Exec Solver = Always

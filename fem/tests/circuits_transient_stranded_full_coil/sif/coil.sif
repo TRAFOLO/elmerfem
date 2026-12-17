@@ -104,6 +104,9 @@ Solver 1  !---- CoilSolver, CoilSolver
   Fix Input Current Density = True
   Nonlinear System Consistent Norm = True
   Coil Closed = Logical True
+  ! The reference values are without the fix, which a stranded coil gets unless this key
+  ! is False (DEV-1747). With the fix the norm of this solver is 0.05 % higher.
+  Coil Conductivity Fix = Logical False
   Narrow Interface = Logical True
   Save Coil Set = Logical True
   Save Coil Index = Logical True
