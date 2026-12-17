@@ -1,0 +1,46 @@
+! Source and switch (component 2) feed node 2; the coil (component 1) runs
+! from node 2 to ground and the freewheel diode (component 3) from ground to
+! node 2, so v_component(3) = -v_component(1).
+$ Circuits = 1
+
+$ C.1.perm = zeros(8)
+$ C.1.perm(0) = 0
+$ C.1.perm(1) = 1
+$ C.1.perm(2) = 2
+$ C.1.perm(3) = 3
+$ C.1.perm(4) = 4
+$ C.1.perm(5) = 5
+$ C.1.perm(6) = 6
+$ C.1.perm(7) = 7
+
+$ C.1.variables = 8
+$ C.1.A = zeros(8,8)
+$ C.1.B = zeros(8,8)
+$ C.1.Mre = zeros(8,8)
+$ C.1.Mim = zeros(8,8)
+
+$ C.1.name.1 = "i_testsource"
+$ C.1.name.2 = "v_testsource"
+$ C.1.name.3 = "i_component(1)"
+$ C.1.name.4 = "v_component(1)"
+$ C.1.name.5 = "i_component(2)"
+$ C.1.name.6 = "v_component(2)"
+$ C.1.name.7 = "i_component(3)"
+$ C.1.name.8 = "v_component(3)"
+
+$ C.1.B(0,1) = 1
+$ C.1.source.1 = "testsource"
+
+! v_testsource = v_component(2) + v_component(1)
+$ C.1.B(1,1) = -1
+$ C.1.B(1,5) = 1
+$ C.1.B(1,3) = 1
+! v_component(1) + v_component(3) = 0
+$ C.1.B(6,7) = 1
+$ C.1.B(6,3) = 1
+! i_testsource = i_component(2); i_component(2) + i_component(3) = i_component(1)
+$ C.1.B(2,0) = 1
+$ C.1.B(2,4) = -1
+$ C.1.B(4,4) = 1
+$ C.1.B(4,6) = 1
+$ C.1.B(4,2) = -1
