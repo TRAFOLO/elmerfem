@@ -1236,6 +1236,8 @@ MODULE Types
     REAL(KIND=dp) :: MinusKclCoeff = 0._dp
     ! Diode: the line of its law it is on, see MODULE CircuitDiode
     INTEGER :: DiodeState = 0
+    ! Switch: closed in the last step it was evaluated for
+    LOGICAL :: SwitchClosed = .FALSE.
   END TYPE Component_t
 
 !-------------------Circuit stuff----------------------------------------------
@@ -1308,7 +1310,7 @@ MODULE Types
     REAL(KIND=dp) :: CrtRelax = 1._dp
     ! A diode was stamped and CircuitsOutput has not looked at its solution yet
     LOGICAL :: DiodesPending = .FALSE.
-    ! A diode changed its line since the field was last solved
+    ! A diode or a switch changed its line since the field was last solved
     LOGICAL :: LineChanged = .FALSE.
     ! The circuit code switched "Linear System Nullify Guess" on, and switches it off
     LOGICAL :: GuessNullified = .FALSE.
