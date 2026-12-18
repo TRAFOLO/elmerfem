@@ -3435,7 +3435,8 @@ CONTAINS
 !------------------------------------------------------------------------------
     TYPE(Component_t) :: Comp
 
-    IsLumpedComponent = Comp % ComponentType == 'resistor' .OR. Comp % ComponentType == 'diode'
+    IsLumpedComponent = Comp % ComponentType == 'resistor' .OR. Comp % ComponentType == 'diode' &
+        .OR. Comp % ComponentType == 'switch'
 !------------------------------------------------------------------------------
   END FUNCTION IsLumpedComponent
 !------------------------------------------------------------------------------
