@@ -1234,6 +1234,8 @@ MODULE Types
     INTEGER, ALLOCATABLE :: PlusDofs(:), MinusDofs(:)
     TYPE(CircuitVariable_t), POINTER :: PlusVar=>NULL(), MinusVar=>NULL(), MinusKcl=>NULL()
     REAL(KIND=dp) :: MinusKclCoeff = 0._dp
+    ! Diode: the line of its law it is on, see MODULE CircuitDiode
+    INTEGER :: DiodeState = 0
   END TYPE Component_t
 
 !-------------------Circuit stuff----------------------------------------------
@@ -1304,6 +1306,12 @@ MODULE Types
     ! values of the last iteration, the exported values and their relaxation
     REAL(KIND=dp), ALLOCATABLE :: CrtIter(:), CrtExp(:)
     REAL(KIND=dp) :: CrtRelax = 1._dp
+    ! A diode was stamped and CircuitsOutput has not looked at its solution yet
+    LOGICAL :: DiodesPending = .FALSE.
+    ! A diode changed its line since the field was last solved
+    LOGICAL :: LineChanged = .FALSE.
+    ! The circuit code switched "Linear System Nullify Guess" on, and switches it off
+    LOGICAL :: GuessNullified = .FALSE.
   END TYPE CircuitModel_t
 !-------------------Circuit stuff----------------------------------------------
 

@@ -3429,6 +3429,18 @@ CONTAINS
 !------------------------------------------------------------------------------
 
 !------------------------------------------------------------------------------
+!> A lumped component has one current and one voltage dof and no elements.
+!------------------------------------------------------------------------------
+  LOGICAL FUNCTION IsLumpedComponent(Comp)
+!------------------------------------------------------------------------------
+    TYPE(Component_t) :: Comp
+
+    IsLumpedComponent = Comp % ComponentType == 'resistor' .OR. Comp % ComponentType == 'diode'
+!------------------------------------------------------------------------------
+  END FUNCTION IsLumpedComponent
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
 !> A massive coil may meet the circuit at its terminal faces instead of through the
 !> W potential. InitTerminalCouplings decides this, once for all solvers.
 !------------------------------------------------------------------------------
@@ -4099,7 +4111,7 @@ END FUNCTION isComponentName
         END SELECT
       END IF
 
-      IF (Comp % ComponentType == 'resistor') THEN
+      IF (IsLumpedComponent(Comp)) THEN
        Comp % ivar % dofs = 1
         Comp % vvar % dofs = 1
         Comp % ivar % pdofs = 0
@@ -8378,6 +8390,8 @@ END FUNCTION isComponentName
         CompParams => CurrentModel % Components(Comp % ComponentId) % Values
         IF( ListCheckPresent(CompParams,'Resistance') ) THEN
           cRes = 'keyword'
+        ELSE IF( IsLumpedComponent(Comp) ) THEN
+          cRes = '-'
         ELSE IF( Comp % CoilType == 'massive' ) THEN
           ! A massive coil integrates a conductance, which CircuitsOutput then
           ! inverts to get something to report as a resistance.
@@ -8417,7 +8431,7 @@ END FUNCTION isComponentName
               I2S(nElem)//' bulk elements but none with "W" support, so they will be skipped!')
         END IF
 
-        IF( Comp % ComponentType /= 'resistor' .AND. nBC > 0 .AND. &
+        IF( .NOT. IsLumpedComponent(Comp) .AND. nBC > 0 .AND. &
             .NOT. CurrentModel % CircuitModel % Harmonic ) THEN
           CALL Warn(Caller,'Component '//I2S(Comp % ComponentId)//&
               ' has boundary elements, but the transient assembly only visits bulk elements!')
@@ -8434,7 +8448,7 @@ END MODULE CircuitsMod
 MODULE CircMatInitMod
 
   USE CircuitsMod
-  USE CircuitUtils, ONLY: ComponentTerminalCoupled, GetTerminalTies
+  USE CircuitUtils, ONLY: ComponentTerminalCoupled, GetTerminalTies, IsLumpedComponent
   IMPLICIT NONE
 
 CONTAINS
@@ -8772,7 +8786,7 @@ CONTAINS
         Cvar => Comp % vvar
         RowId = Cvar % ValueId + nm
         ColId = Cvar % ValueId + nm
-        IF (Comp % ComponentType == 'resistor') THEN
+        IF (IsLumpedComponent(Comp)) THEN
             CALL CountMatElement(Rows, Cnts, RowId, 1)
             CALL CountMatElement(Rows, Cnts, RowId, 1)
             CYCLE
@@ -8873,7 +8887,7 @@ CONTAINS
         VvarId = Comp % vvar % ValueId + nm
         IvarId = Comp % ivar % ValueId + nm
 
-        IF (Comp % ComponentType == 'resistor') THEN
+        IF (IsLumpedComponent(Comp)) THEN
             CALL CreateMatElement(Rows, Cols, Cnts, VvarId, IvarId)
             CALL CreateMatElement(Rows, Cols, Cnts, VvarId, VvarId)
             CYCLE
