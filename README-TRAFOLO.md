@@ -90,6 +90,27 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   such as `Resistance = Variable "crt i 2"` converge as a Picard fixed point within each
   timestep (needs `Export Circuit Variables = True` and `Steady State Max Iterations > 1`;
   optional damping via `Circuit Variable Relaxation Factor`).
+- `Component Type = Diode` — a lumped diode for transient circuits, the region-wise linear model
+  of circuit simulators: blocking `V = Roff*I` between `-Vz` and `Vf`, conducting
+  `V = Ron*I + Vf*(1 - Ron/Roff)`, breakdown `V = Ron*I - Vz*(1 - Ron/Roff)`. Keywords:
+  `Diode On Resistance` (required), `Diode Forward Voltage` (default 0), `Diode Off Resistance`
+  (default 1e5), `Diode Breakdown Voltage` (optional; without it there is no breakdown line). Each
+  diode is solved on one line; `CircuitsOutput` moves a diode whose solution left its line to the
+  neighbouring one and the timestep is solved again, until no diode moves (exact for the law,
+  nothing to tune). After a line change the next solve of the field starts from a zero guess
+  (`Linear System Nullify Guess`, set for that solve only): started from the solution of the other
+  line an iterative solve diverges. With `Linear System Robust` the solve still has to reach its
+  tolerance: `Linear System Robust Tolerance` is set to 0 unless the SIF gives it. The circuit
+  solver and `CircuitsOutput` have to run in every coupled iteration (the default, as long as they
+  are not paired to the field solver), `CircuitsOutput` after the field solver, and
+  `Steady State Max Iterations` has to be 2 or more (10 is plenty); all are checked. No reverse
+  recovery, no junction capacitance, no harmonic runs.
+  Field solver: direct, or BiCGStabL with `Linear System Preconditioning = Circuit` at a tolerance
+  of 1e-10, in 2D also with ILU. Without a preconditioner BiCGStabL breaks down in some steps of a
+  circuit that a large resistance leaves nearly dead (a plain resistor of 1e5 ohm does it too);
+  `Linear System Nullify Guess = Logical True` avoids that.
+  Tests: `circuits2D_transient_diode_rectifier`, `circuits2D_transient_zener_clamp`,
+  `circuits2D_transient_zener_reversal`, `circuits2D_transient_diode_iterative`.
 - `Coil Type = flat wire` — rectangular (flat) wire windings as a block of turn cells
   (`CircuitsAndDynamics`, 3D, transient and harmonic). The block is split by the normalized
   `Alpha`/`Beta` direction fields into one cell per turn along `Stacking Direction = beta|alpha`
