@@ -1004,7 +1004,7 @@ CONTAINS
     CALL ListAddLogical(Solver % Values, 'Skip Compute Steady State Change', .TRUE.)
   END SUBROUTINE CheckDiodeOutputSolver
 
-  !> After a diode changed its line, the next field solve starts
+  !> After a diode or a switch changed its line, the next field solve starts
   !> from a zero guess: the solution of the other line is no initial guess, an
   !> iterative solve started from it diverges.
   SUBROUTINE NullifyGuessAfterLineChange(Ckt)
@@ -1566,6 +1566,11 @@ CONTAINS
           Comp % UseCoilResistance = .FALSE.
         END IF
       END IF
+      ! Like a keyword resistance: the whole value on every partition, not summed.
+      IF (Comp % ComponentType == 'switch') THEN
+        Comp % Resistance = SwitchResistance(Comp, CompParams, dt)
+        Comp % UseCoilResistance = .TRUE.
+      END IF
 
       IsActive = .TRUE.
       IF( Circuit % Parallel ) THEN
@@ -1573,7 +1578,7 @@ CONTAINS
       END IF
 
       IF ( IsActive ) THEN
-        IF (Comp % ComponentType == 'resistor') THEN
+        IF (Comp % ComponentType == 'resistor' .OR. Comp % ComponentType == 'switch') THEN
             CALL Info('AddComponentEquationsAndCouplings',&
                 'Writing resistor equation, component '//i2s(CompInd), Level = 7)
             CALL AddToMatrixElement(CM, VvarId, IvarId, Comp % Resistance)
@@ -1724,6 +1729,43 @@ CONTAINS
     DEALLOCATE(Tcoef)
 !------------------------------------------------------------------------------
    END SUBROUTINE AddComponentEquationsAndCouplings
+!------------------------------------------------------------------------------
+
+!------------------------------------------------------------------------------
+!> PWM switch: closed while the middle of the timestep lies in the on-time, so
+!> that edges on time grid points are exact and round-off cannot move them.
+!------------------------------------------------------------------------------
+   FUNCTION SwitchResistance(Comp, CompParams, dt) RESULT(R)
+!------------------------------------------------------------------------------
+    TYPE(Component_t) :: Comp
+    TYPE(ValueList_t), POINTER :: CompParams
+    REAL(KIND=dp) :: dt, R
+    REAL(KIND=dp) :: f, duty, phase, Ron, Roff
+    ! Against round-off at an edge in the middle of a step: every period, the
+    ! step on the start of the on-time is closed and the step on its end open.
+    REAL(KIND=dp), PARAMETER :: EDGE_SHIFT = 1.0e-6_dp
+    CHARACTER(:), ALLOCATABLE :: Who
+    LOGICAL :: Found, Closed
+
+    Who = 'Component '//I2S(Comp % ComponentId)//': '
+    IF (.NOT. TransientSimulation) CALL Fatal(Caller, Who//'a switch needs a transient simulation')
+    f = ListGetCReal(CompParams, 'Switch Frequency', Found)
+    IF (.NOT. Found .OR. f <= 0._dp) CALL Fatal(Caller, Who//'needs "Switch Frequency" > 0')
+    duty = ListGetCReal(CompParams, 'Switch Duty Cycle', Found)
+    IF (.NOT. Found .OR. duty < 0._dp .OR. duty > 1._dp) CALL Fatal(Caller, &
+        Who//'needs "Switch Duty Cycle" from 0 to 1')
+    phase = ListGetCReal(CompParams, 'Switch Phase', Found)
+    Ron = ListGetCReal(CompParams, 'Switch On Resistance', Found)
+    IF (.NOT. Found) CALL Fatal(Caller, Who//'needs "Switch On Resistance"')
+    Roff = ListGetCReal(CompParams, 'Switch Off Resistance', Found)
+    IF (.NOT. Found) Roff = 1.0e5_dp
+
+    Closed = MODULO((GetTime() - dt / 2) * f - phase / 360 + EDGE_SHIFT, 1._dp) < duty
+    R = MERGE(Ron, Roff, Closed)
+    IF (Closed .NEQV. Comp % SwitchClosed) CurrentModel % CircuitModel % LineChanged = .TRUE.
+    Comp % SwitchClosed = Closed
+!------------------------------------------------------------------------------
+   END FUNCTION SwitchResistance
 !------------------------------------------------------------------------------
 
 !------------------------------------------------------------------------------
@@ -3366,8 +3408,9 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
     DO CompInd = 1, Circuit % n_comp
       Comp => Circuit % Components(CompInd)
 
-      IF (Comp % ComponentType == 'diode') CALL Fatal('AddComponentEquationsAndCouplings', &
-          'Component '//I2S(Comp % ComponentId)//': a diode needs a transient simulation')
+      IF (Comp % ComponentType == 'diode' .OR. Comp % ComponentType == 'switch') &
+          CALL Fatal('AddComponentEquationsAndCouplings', 'Component '//I2S(Comp % ComponentId)// &
+          ': a '//Comp % ComponentType//' needs a transient simulation')
 
       Comp % Resistance = 0._dp
       Comp % Conductance = 0._dp

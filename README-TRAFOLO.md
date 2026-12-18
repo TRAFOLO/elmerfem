@@ -111,6 +111,17 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   `Linear System Nullify Guess = Logical True` avoids that.
   Tests: `circuits2D_transient_diode_rectifier`, `circuits2D_transient_zener_clamp`,
   `circuits2D_transient_zener_reversal`, `circuits2D_transient_diode_iterative`.
+  `Component Type = Switch` is a PWM switch for transient circuits, a resistor of
+  `Switch On Resistance` (required) or `Switch Off Resistance` (default 1e5). Keywords
+  `Switch Frequency` (required), `Switch Duty Cycle` (required, 0 to 1), `Switch Phase` (degrees,
+  default 0, delays the start of the on-time); all may depend on time. It is closed while the
+  middle of the timestep lies in the on-time, so edges on time grid points are exact and other edges
+  round to the nearest step. Linear in every step, no iteration; an edge is a line change as for a
+  diode, the next solve starts from a zero guess. Field solver as for the diode.
+  Tests: `circuits2D_transient_switch_pwm`, `circuits2D_transient_buck`,
+  `circuits2D_transient_flyback` (three outputs, a zener clamp, direct solver) and
+  `circuits2D_transient_flyback_iterative` (the same with BiCGStabL in robust mode), both on 1 and
+  4 ranks.
 - `Coil Type = flat wire` — rectangular (flat) wire windings as a block of turn cells
   (`CircuitsAndDynamics`, 3D, transient and harmonic). The block is split by the normalized
   `Alpha`/`Beta` direction fields into one cell per turn along `Stacking Direction = beta|alpha`
