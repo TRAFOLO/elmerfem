@@ -801,6 +801,237 @@ END MODULE TransientHomogCircuitState
 
 
 !------------------------------------------------------------------------------
+!> Diode component: the region-wise linear law of circuit simulators,
+!>   blocking    V = Roff*I                     for -Vz <= V <= Vf
+!>   conducting  V = Ron*I + Vf*(1 - Ron/Roff)  for I >= Vf/Roff
+!>   breakdown   V = Ron*I - Vz*(1 - Ron/Roff)  for I <= -Vz/Roff
+!> A diode is stamped on the line it is on. CircuitsOutput moves a diode whose
+!> solution left its line to the neighbouring line and then keeps the coupled
+!> loop going; when none moves, the solution is exact for the law.
+!------------------------------------------------------------------------------
+MODULE CircuitDiode
+  USE Types
+  USE DefUtils
+  IMPLICIT NONE
+  PRIVATE
+  PUBLIC :: IsDiode, HasDiode, GetDiodeLine, UpdateDiodes, &
+      CheckDiodeCircuitSolver, CheckDiodeOutputSolver, NullifyGuessAfterLineChange
+
+  INTEGER, PARAMETER :: BREAKDOWN = -1, BLOCKING = 0, CONDUCTING = 1
+  ! Against round-off and the noise of an iterative solve: a diode moves only
+  ! when it is past its knee by this share of the largest component V or I.
+  REAL(KIND=dp), PARAMETER :: KNEE_TOLERANCE = 1.0e-5_dp
+
+  TYPE DiodeLaw_t
+    REAL(KIND=dp) :: Vf, Ron, Roff, Vz
+    LOGICAL :: HasBreakdown
+  END TYPE DiodeLaw_t
+
+CONTAINS
+
+  LOGICAL FUNCTION IsDiode(Comp)
+    TYPE(Component_t) :: Comp
+
+    IsDiode = Comp % ComponentType == 'diode'
+  END FUNCTION IsDiode
+
+  LOGICAL FUNCTION HasDiode(Ckt)
+    TYPE(CircuitModel_t) :: Ckt
+    INTEGER :: p, j
+
+    HasDiode = .FALSE.
+    DO p = 1, Ckt % n_Circuits
+      DO j = 1, Ckt % Circuits(p) % n_comp
+        IF (IsDiode(Ckt % Circuits(p) % Components(j))) HasDiode = .TRUE.
+      END DO
+    END DO
+  END FUNCTION HasDiode
+
+  FUNCTION GetDiodeLaw(Comp) RESULT(Law)
+    TYPE(Component_t) :: Comp
+    TYPE(DiodeLaw_t) :: Law
+    TYPE(ValueList_t), POINTER :: Params
+    CHARACTER(:), ALLOCATABLE :: Who
+    LOGICAL :: Found
+
+    Params => CurrentModel % Components(Comp % ComponentId) % Values
+    Who = 'Component '//I2S(Comp % ComponentId)//': '
+    Law % Vf = ListGetConstReal(Params, 'Diode Forward Voltage', Found)
+    Law % Ron = ListGetConstReal(Params, 'Diode On Resistance', Found)
+    IF (.NOT. Found) CALL Fatal('CircuitDiode', Who//'"Diode On Resistance" is required')
+    Law % Roff = ListGetConstReal(Params, 'Diode Off Resistance', Found)
+    IF (.NOT. Found) Law % Roff = 1.0e5_dp
+    Law % Vz = ListGetConstReal(Params, 'Diode Breakdown Voltage', Law % HasBreakdown)
+
+    IF (Law % Ron <= 0._dp .OR. Law % Ron >= Law % Roff) CALL Fatal('CircuitDiode', &
+        Who//'needs 0 < "Diode On Resistance" < "Diode Off Resistance"')
+    IF (Law % Vf < 0._dp) CALL Fatal('CircuitDiode', Who//'"Diode Forward Voltage" must not be negative')
+    IF (Law % HasBreakdown .AND. Law % Vz <= 0._dp) CALL Fatal('CircuitDiode', &
+        Who//'"Diode Breakdown Voltage" must be positive')
+  END FUNCTION GetDiodeLaw
+
+  !> The line of the diode's state as V = r*I + v0.
+  SUBROUTINE GetDiodeLine(Comp, r, v0)
+    TYPE(Component_t) :: Comp
+    REAL(KIND=dp) :: r, v0
+    TYPE(DiodeLaw_t) :: Law
+
+    Law = GetDiodeLaw(Comp)
+    SELECT CASE (Comp % DiodeState)
+    CASE (CONDUCTING)
+      r = Law % Ron
+      v0 = Law % Vf * (1._dp - Law % Ron / Law % Roff)
+    CASE (BREAKDOWN)
+      r = Law % Ron
+      v0 = -Law % Vz * (1._dp - Law % Ron / Law % Roff)
+    CASE DEFAULT
+      r = Law % Roff
+      v0 = 0._dp
+    END SELECT
+  END SUBROUTINE GetDiodeLine
+
+  !> Move every diode whose solution left its line to the neighbouring line.
+  !> Settled: no diode moved. crt must be the same on every partition.
+  SUBROUTINE UpdateDiodes(Ckt, crt, Settled)
+    TYPE(CircuitModel_t) :: Ckt
+    REAL(KIND=dp) :: crt(:)
+    LOGICAL :: Settled
+    TYPE(Component_t), POINTER :: Comp
+    TYPE(DiodeLaw_t) :: Law
+    REAL(KIND=dp) :: v, i, dv, di
+    INTEGER :: p, j, State
+    CHARACTER(*), PARAMETER :: StateName(-1:1) = ['breakdown ', 'blocking  ', 'conducting']
+
+    dv = 0._dp
+    di = 0._dp
+    DO p = 1, Ckt % n_Circuits
+      DO j = 1, Ckt % Circuits(p) % n_comp
+        Comp => Ckt % Circuits(p) % Components(j)
+        dv = MAX(dv, ABS(crt(Comp % vvar % ValueId)))
+        di = MAX(di, ABS(crt(Comp % ivar % ValueId)))
+      END DO
+    END DO
+    dv = KNEE_TOLERANCE * dv
+    di = KNEE_TOLERANCE * di
+
+    Settled = .TRUE.
+    DO p = 1, Ckt % n_Circuits
+      DO j = 1, Ckt % Circuits(p) % n_comp
+        Comp => Ckt % Circuits(p) % Components(j)
+        IF (.NOT. IsDiode(Comp)) CYCLE
+        Law = GetDiodeLaw(Comp)
+        v = crt(Comp % vvar % ValueId)
+        i = crt(Comp % ivar % ValueId)
+
+        State = Comp % DiodeState
+        SELECT CASE (State)
+        CASE (BLOCKING)
+          IF (v > Law % Vf + dv) THEN
+            State = CONDUCTING
+          ELSE IF (Law % HasBreakdown .AND. v < -Law % Vz - dv) THEN
+            State = BREAKDOWN
+          END IF
+        CASE (CONDUCTING)
+          IF (i < Law % Vf / Law % Roff - di) State = BLOCKING
+        CASE (BREAKDOWN)
+          IF (i > -Law % Vz / Law % Roff + di) State = BLOCKING
+        END SELECT
+
+        IF (State /= Comp % DiodeState) THEN
+          CALL Info('CircuitDiode', 'Component '//I2S(Comp % ComponentId)//': '// &
+              TRIM(StateName(Comp % DiodeState))//' -> '//TRIM(StateName(State)), Level=7)
+          Comp % DiodeState = State
+          Settled = .FALSE.
+          Ckt % LineChanged = .TRUE.
+        END IF
+
+        ! So that r_component is V/I and p_dc_component the loss V*I.
+        Comp % Resistance = Law % Roff
+        IF (i /= 0._dp) Comp % Resistance = v / i
+      END DO
+    END DO
+    Ckt % DiodesPending = .FALSE.
+  END SUBROUTINE UpdateDiodes
+
+  !> A diode needs the circuit solver in every coupled iteration and the
+  !> output solver to have looked at the previous solution.
+  SUBROUTINE CheckDiodeCircuitSolver(Solver, Ckt)
+    TYPE(Solver_t) :: Solver
+    TYPE(CircuitModel_t) :: Ckt
+    TYPE(DiodeLaw_t) :: Law
+    TYPE(ValueList_t), POINTER :: Params
+    INTEGER :: p, j
+    LOGICAL :: Found
+
+    ! The keywords are checked on every partition, the line is stamped on one.
+    DO p = 1, Ckt % n_Circuits
+      DO j = 1, Ckt % Circuits(p) % n_comp
+        IF (IsDiode(Ckt % Circuits(p) % Components(j))) &
+            Law = GetDiodeLaw(Ckt % Circuits(p) % Components(j))
+      END DO
+    END DO
+
+    IF (ListGetInteger(CurrentModel % Simulation, 'Steady State Max Iterations', Found) < 2) &
+        CALL Fatal('CircuitDiode', 'A diode needs "Steady State Max Iterations" of 2 or more')
+    IF (Solver % SolverExecWhen /= SOLVER_EXEC_ALWAYS) CALL Fatal('CircuitDiode', &
+        'A diode needs the circuit solver in every coupled iteration: "Exec Solver = Always"')
+    IF (Ckt % DiodesPending) CALL Fatal('CircuitDiode', &
+        'A diode needs the "CircuitsOutput" solver after the field solver')
+
+    ! The lines are chosen from the solved circuit, and the robust mode of the
+    ! iterative methods takes a solve short of its tolerance as converged.
+    Params => Ckt % ASolver % Values
+    IF (ListGetLogical(Params, 'Linear System Robust', Found)) THEN
+      IF (.NOT. ListCheckPresent(Params, 'Linear System Robust Tolerance')) THEN
+        CALL ListAddConstReal(Params, 'Linear System Robust Tolerance', 0._dp)
+        CALL Info('CircuitDiode', '"Linear System Robust Tolerance" set to 0: '// &
+            'the diodes need a field solve that reaches its tolerance', Level=6)
+      END IF
+    END IF
+  END SUBROUTINE CheckDiodeCircuitSolver
+
+  !> The output solver publishes the diodes' verdict to the coupled loop, so it
+  !> has to run in every coupled iteration, after the field solver.
+  SUBROUTINE CheckDiodeOutputSolver(Solver, Ckt)
+    TYPE(Solver_t) :: Solver
+    TYPE(CircuitModel_t) :: Ckt
+
+    IF (Solver % SolverExecWhen /= SOLVER_EXEC_ALWAYS) CALL Fatal('CircuitDiode', &
+        'A diode needs "CircuitsOutput" in every coupled iteration: "Exec Solver = Always"')
+    IF (Solver % SolverId < Ckt % ASolver % SolverId) CALL Fatal('CircuitDiode', &
+        'A diode needs "CircuitsOutput" after the field solver')
+    ! ComputeChange would overwrite the verdict.
+    CALL ListAddLogical(Solver % Values, 'Skip Compute Steady State Change', .TRUE.)
+  END SUBROUTINE CheckDiodeOutputSolver
+
+  !> After a diode changed its line, the next field solve starts
+  !> from a zero guess: the solution of the other line is no initial guess, an
+  !> iterative solve started from it diverges.
+  SUBROUTINE NullifyGuessAfterLineChange(Ckt)
+    TYPE(CircuitModel_t) :: Ckt
+    TYPE(ValueList_t), POINTER :: Params
+    LOGICAL :: Found
+
+    IF (.NOT. (Ckt % LineChanged .OR. Ckt % GuessNullified)) RETURN
+    Params => Ckt % ASolver % Values
+    IF (Ckt % LineChanged) THEN
+      ! Given in the SIF, the keyword stays as it is.
+      IF (.NOT. ListGetLogical(Params, 'Linear System Nullify Guess', Found)) THEN
+        CALL ListAddLogical(Params, 'Linear System Nullify Guess', .TRUE.)
+        Ckt % GuessNullified = .TRUE.
+      END IF
+    ELSE IF (Ckt % GuessNullified) THEN
+      CALL ListAddLogical(Params, 'Linear System Nullify Guess', .FALSE.)
+      Ckt % GuessNullified = .FALSE.
+    END IF
+    Ckt % LineChanged = .FALSE.
+  END SUBROUTINE NullifyGuessAfterLineChange
+
+END MODULE CircuitDiode
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
 !> Initialization for the primary solver: CurrentSource
 !------------------------------------------------------------------------------
 SUBROUTINE CircuitsAndDynamics_init( Model,Solver,dt,TransientSimulation )
@@ -871,6 +1102,7 @@ SUBROUTINE CircuitsAndDynamics( Model,Solver,dt,TransientSimulation )
   USE CircMatInitMod
   USE MGDynMaterialUtils
   USE TransientHomogCircuitState
+  USE CircuitDiode
   IMPLICIT NONE
 !------------------------------------------------------------------------------
   TYPE(Solver_t) :: Solver       !< Linear & nonlinear equation solver options
@@ -1112,10 +1344,12 @@ SUBROUTINE CircuitsAndDynamics( Model,Solver,dt,TransientSimulation )
   ! Before: the exported variables were written only once per timestep, from
   ! PrevValues (the block just above), so any solution dependence lagged a full
   ! timestep and never updated during the coupled iterations.
-  ! Limitations: Picard only (no Newton); convergence of the coupled loop is
-  ! monitored by the attached field solver, so a circuit with no FEM-coupled
-  ! component has no monitor; the refresh is a no-op unless the solver has
-  ! Export Circuit Variables = True (Circuits_ToMeshVariable early-returns).
+  ! Limitations: Picard (no Newton) for keywords that depend on the solution;
+  ! a Diode component settles its own law, see MODULE CircuitDiode;
+  ! convergence of the coupled loop is monitored by the attached field solver,
+  ! so a circuit with no FEM-coupled component has no monitor; the refresh is
+  ! a no-op unless the solver has Export Circuit Variables = True
+  ! (Circuits_ToMeshVariable early-returns).
   ! Backward compatible: at coupled iteration 1 of a timestep the Lagrange
   ! values still equal PrevValues (rotated just above), so with the default
   ! w = 1 and Steady State Max Iterations = 1 the values written here are
@@ -1129,6 +1363,11 @@ SUBROUTINE CircuitsAndDynamics( Model,Solver,dt,TransientSimulation )
       Ckt % CrtExp = Ckt % CrtIter
       CALL Circuits_ToMeshVariable(Solver,Ckt % CrtIter)
     END IF
+  END IF
+
+  IF (HasDiode(Ckt)) THEN
+    CALL CheckDiodeCircuitSolver(Solver, Ckt)
+    Ckt % DiodesPending = .TRUE.
   END IF
 
   max_element_dofs = Model % Mesh % MaxElementDOFs
@@ -1151,6 +1390,7 @@ SUBROUTINE CircuitsAndDynamics( Model,Solver,dt,TransientSimulation )
     CALL AddBasicCircuitEquations(p,Ckt % Crt,dt)
     CALL AddComponentEquationsAndCouplings(p, max_element_dofs,dt,Ckt % Crt)
   END DO
+  CALL NullifyGuessAfterLineChange(Ckt)
 
   IF(.NOT. ASSOCIATED( CM ) ) THEN
     Asolver %  Matrix % AddMatrix => NULL()
@@ -1271,7 +1511,7 @@ CONTAINS
     INTEGER :: VvarId, IvarId, q, j, astat
     REAL(KIND=dp), ALLOCATABLE :: Tcoef(:,:,:)
     REAL(KIND=dp) :: RotM(3,3,nn)
-    REAL(KIND=dp) :: val, dt, crt(:)
+    REAL(KIND=dp) :: val, dt, crt(:), r, v0
     CHARACTER(LEN=MAX_NAME_LEN) :: CoilType
     LOGICAL :: Found, IsActive
 
@@ -1338,6 +1578,12 @@ CONTAINS
                 'Writing resistor equation, component '//i2s(CompInd), Level = 7)
             CALL AddToMatrixElement(CM, VvarId, IvarId, Comp % Resistance)
             CALL AddToMatrixElement(CM, VvarId, VvarId, -1._dp)
+        ELSE IF (IsDiode(Comp)) THEN
+          ! r*I - V = -v0 on the line the diode is on
+          CALL GetDiodeLine(Comp, r, v0)
+          CALL AddToMatrixElement(CM, VvarId, IvarId, r)
+          CALL AddToMatrixElement(CM, VvarId, VvarId, -1._dp)
+          CM % RHS(VvarId) = CM % RHS(VvarId) - v0
         ELSE
           SELECT CASE (Comp % CoilType)
           CASE('stranded')
@@ -1396,7 +1642,7 @@ CONTAINS
         END IF
       END IF
 
-      IF (Comp % ComponentType == 'resistor') CYCLE
+      IF (IsLumpedComponent(Comp)) CYCLE
 
       ! Walked backwards over the component's own element list, which
       ! BuildComponentElementLists() filled using ElAssocToComp(). Same elements
@@ -3120,6 +3366,9 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
     DO CompInd = 1, Circuit % n_comp
       Comp => Circuit % Components(CompInd)
 
+      IF (Comp % ComponentType == 'diode') CALL Fatal('AddComponentEquationsAndCouplings', &
+          'Component '//I2S(Comp % ComponentId)//': a diode needs a transient simulation')
+
       Comp % Resistance = 0._dp
       Comp % Conductance = 0._dp
       IF (ALLOCATED(Comp % StrandWeight)) Comp % StrandWeight = 0._dp
@@ -4560,6 +4809,7 @@ SUBROUTINE CircuitsOutput(Model,Solver,dt,Transient)
    USE CircuitUtils
    USE CircuitsMod
    USE TransientHomogCircuitState
+   USE CircuitDiode
    IMPLICIT NONE
 !------------------------------------------------------------------------------
    TYPE(Model_t) :: Model
@@ -4588,7 +4838,7 @@ SUBROUTINE CircuitsOutput(Model,Solver,dt,Transient)
    COMPLEX(KIND=dp) :: Current
    REAL(KIND=dp) :: CompRealPower, p_dc_component
 
-   LOGICAL :: Found
+   LOGICAL :: Found, Settled
 !------------------------------------------------------------------------------
 ! EEC variables
 !------------------------------------------------------------------------------
@@ -4817,6 +5067,13 @@ SUBROUTINE CircuitsOutput(Model,Solver,dt,Transient)
          CALL Info(Caller, Message, Level=5)
        END IF
      END BLOCK
+   END IF
+
+   ! The verdict of the diodes ends or continues the coupled loop.
+   IF (HasDiode(Ckt)) THEN
+     CALL CheckDiodeOutputSolver(Solver, Ckt)
+     CALL UpdateDiodes(Ckt, crt, Settled)
+     Solver % Variable % SteadyConverged = MERGE(1, 0, Settled)
    END IF
 
    ! Export circuit & dynamic variables for "SaveScalars":
