@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
@@ -45,14 +45,17 @@ class Diode:
 @dataclass
 class Net:
     """Branches (kind, a, b, value), I from node a to node b, V = pot(a) - pot(b), 0 is ground:
-    'V' source value(t), 'R' resistance or r(t, dt), 'L' the coil's resistance, 'D' a Diode."""
+    'V' source value(t), 'R' resistance or r(t, dt), 'C' capacitance, 'D' a Diode, 'L' a coil's
+    resistance; the coils, in the order of their branches, couple through the inductance matrix."""
     nodes: int
     branches: list[tuple[str, int, int, object]]
+    inductance: np.ndarray = field(default_factory=lambda: np.array([[L_COIL]]))
 
-    def solve(self, t: float, dt: float, iold: np.ndarray, states: dict[int, int]) -> np.ndarray:
+    def solve(self, t: float, dt: float, old: np.ndarray, states: dict[int, int]) -> np.ndarray:
         """Rows (I, V) of every branch."""
         nn, nb = self.nodes - 1, len(self.branches)
         m, rhs = np.zeros((nn + nb, nn + nb)), np.zeros(nn + nb)
+        coils = [k for k, br in enumerate(self.branches) if br[0] == 'L']
         for k, (kind, a, b, val) in enumerate(self.branches):
             row = nn + k
             for node, sign in ((a, 1.0), (b, -1.0)):
@@ -63,8 +66,13 @@ class Net:
                 rhs[row] = val(t)
             elif kind == 'R':
                 m[row, row] = -(val(t, dt) if callable(val) else val)
+            elif kind == 'C':
+                m[row, row], rhs[row] = -dt / val, old[k, 1]
             elif kind == 'L':
-                m[row, row], rhs[row] = -(val + L_COIL / dt), -L_COIL / dt * iold[k]
+                lrow = self.inductance[coils.index(k)] / dt
+                m[row, row] -= val
+                m[row, nn + np.array(coils)] -= lrow
+                rhs[row] = -lrow @ old[coils, 0]
             else:
                 r, rhs[row] = val.line(states[k])
                 m[row, row] = -r
@@ -74,18 +82,18 @@ class Net:
 
     def run(self, dt: float, nsteps: int) -> list[np.ndarray]:
         diodes = [k for k, br in enumerate(self.branches) if br[0] == 'D']
-        iold, out = np.zeros(len(self.branches)), []
+        old, out = np.zeros((len(self.branches), 2)), []
         for step in range(1, nsteps + 1):
             fits = []
             for combo in itertools.product(*[self.branches[k][3].states() for k in diodes]):
                 states = dict(zip(diodes, combo))
-                iv = self.solve(step * dt, dt, iold, states)
+                iv = self.solve(step * dt, dt, old, states)
                 eps = 1e-9 * max(1.0, np.abs(iv).max())
                 if all(self.branches[k][3].on_line(states[k], *iv[k], eps) for k in diodes):
                     fits.append(iv)
             # Exactly one fit, or several with the same solution: a tie at a knee.
             assert fits and all(np.allclose(f, fits[0], rtol=1e-9, atol=1e-12) for f in fits), step
-            iold = fits[0][:, 0]
+            old = fits[0]
             out.append(fits[0])
         return out
 
@@ -105,6 +113,29 @@ def rectifier(diode: Diode) -> Net:
     """Source - coil - diode, the circuit of the rectifier and zener clamp tests."""
     sine = lambda t: 10.0 * math.sin(2.0 * math.pi * 0.2 * t)
     return Net(3, [('V', 1, 0, sine), ('L', 1, 2, 1.0), ('D', 2, 0, diode)])
+
+
+# H, primary, S1, S2: the field solver on the flyback mesh, 1 A/s in one winding per run
+FLYBACK_L = np.array([
+    [6.5824537430e-05, 3.3155493709e-05, 1.2426319349e-05],
+    [3.3155493709e-05, 1.8479745260e-05, 6.9299249124e-06],
+    [1.2426319349e-05, 6.9299249124e-06, 2.7430924680e-06],
+])
+
+
+def flyback() -> Net:
+    """24 V, switch at 50 kHz, duty 0.35; diode + zener clamp across the primary; two outputs,
+    each a diode into a capacitor with a load in parallel. Nodes: 1 supply, 2 switch, 3 clamp,
+    then per output the coil end and the output; both outputs return to ground."""
+    coils = [('L', 1, 2, 0.06), ('L', 0, 4, 0.025), ('L', 0, 6, 0.006)]
+    sw = switch(5.0e4, 0.35, 0.0, ron=0.05, roff=1.0e6)
+    primary = [('V', 1, 0, lambda t: 24.0), ('R', 2, 0, sw),
+               ('D', 2, 3, Diode(0.8, 0.03, 1.0e6)), ('D', 1, 3, Diode(0.8, 0.2, 1.0e6, vz=40.0))]
+    outputs = []
+    for coil, capacitance, load in ((4, 4.7e-6, 50.0), (6, 10.0e-6, 6.0)):
+        outputs += [('D', coil, coil + 1, Diode(0.4, 0.03, 1.0e6)), ('C', coil + 1, 0, capacitance),
+                    ('R', coil + 1, 0, load)]
+    return Net(8, coils + primary + outputs, FLYBACK_L)
 
 
 if __name__ == '__main__':
@@ -129,3 +160,10 @@ if __name__ == '__main__':
     out = Net(3, buck).run(0.1, 150)
     for step in (120, 150):
         report('buck', out, step, 2, 'current')
+
+    out = flyback().run(2.0e-7, 300)
+    report('flyback', out, 235, 0, 'current')
+    for coil in (1, 2):
+        report('flyback', out, 245, coil, 'current')
+    for capacitor in (8, 11):
+        report('flyback', out, 300, capacitor, 'voltage')
