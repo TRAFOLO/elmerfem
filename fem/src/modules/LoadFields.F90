@@ -129,7 +129,8 @@ SUBROUTINE LoadFields( Model,Solver,dt,TransientSimulation )
   REAL(KIND=dp), POINTER :: VarFdP(:), VarFqP(:), VarDens(:)
   
   TYPE(Variable_t),POINTER :: TmpVar1, TmpVar2, TmpVar3, VarLoadWkg, VarLoadWm3, VarBT
-  TYPE(Variable_t),POINTER :: VarBase1, VarBase2, VarDeltaB
+  TYPE(Variable_t),POINTER :: VarBase1, VarBase2, VarDeltaB, VarNodalHeat
+  REAL(KIND=dp), ALLOCATABLE :: NodalHeat(:)
   
   SAVE Visit, EMSim
 
@@ -205,11 +206,24 @@ SUBROUTINE LoadFields( Model,Solver,dt,TransientSimulation )
           TmpVar1 % Values = TmpVar1 % Values + VarLoadWkg % Values
           TmpVar2 % Values = TmpVar2 % Values + VarLoadWm3 % Values
           TmpVar3 % Values = TmpVar3 % Values + VarBT % Values
+
+          ! The heat of an impedance boundary coil sits on its surface: CalcFields writes it only as the nodal load
+          ! Nodal Joule Heating [W], none of it is in LoadWkg. Summed over the harmonics as the fields above, for
+          ! Temperature Load = Equals "Nodal Joule Heating". The files hold it only when the case asked for it.
+          VarNodalHeat => VariableGet( Mesh % Variables, 'Nodal Joule Heating', ThisOnly = .TRUE. )
+          IF( ASSOCIATED( VarNodalHeat ) ) THEN
+            IF( .NOT. ALLOCATED( NodalHeat ) ) THEN
+              ALLOCATE( NodalHeat(SIZE(VarNodalHeat % Values)) )
+              NodalHeat = 0.0_dp
+            END IF
+            NodalHeat = NodalHeat + VarNodalHeat % Values
+          END IF
         END DO
         
         VarLoadWkg % Values = TmpVar1 % Values
         VarLoadWm3 % Values = TmpVar2 % Values
         VarBT % Values = TmpVar3 % Values
+        IF( ALLOCATED( NodalHeat ) ) VarNodalHeat % Values = NodalHeat
         
       CASE ('transient')
         LossMethodStr = GetString( SolverParams, 'Transient Core Loss Method', Found )

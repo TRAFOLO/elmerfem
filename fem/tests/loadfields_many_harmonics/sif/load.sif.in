@@ -1,5 +1,6 @@
 ! LoadFields over @N@ harmonic result files (DEV-1157: at 64 the frequency list overran the message line and the
-! run stopped with "End of record"). The summed LoadWm3 must be @SUM@ (odd files hold 1, even files 2).
+! run stopped with "End of record"). The summed LoadWm3 and the summed nodal load must be @SUM@ (odd files
+! hold 1, even files 2).
 Header
   Mesh DB "." "cube"
 End
@@ -14,7 +15,7 @@ Body 1
   Equation = 1
 End
 Equation 1
-  Active Solvers(2) = 1 2
+  Active Solvers(3) = 1 2 3
 End
 Solver 1
   Procedure = "LoadFields" "LoadFields"
@@ -33,5 +34,15 @@ Solver 2
   Operator 2 = min
   Show Norm Index = 1
 End
+Solver 3
+  Equation = check nodal load
+  Procedure = "SaveData" "SaveScalars"
+  Filename = nodal.dat
+  Variable 1 = Nodal Joule Heating
+  Operator 1 = min
+  Show Norm Index = 1
+End
 Solver 2 :: Reference Norm = Real @SUM@
 Solver 2 :: Reference Norm Tolerance = Real 1e-12
+Solver 3 :: Reference Norm = Real @SUM@
+Solver 3 :: Reference Norm Tolerance = Real 1e-12

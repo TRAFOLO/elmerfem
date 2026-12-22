@@ -594,6 +594,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
 !------------------------------------------------------------------------------
    USE MagnetoDynamicsUtils
    USE LumpingUtils, ONLY : ComponentCoilEnergy, ComponentNodalForceReduction, ComponentStokesTheorem
+   USE ParallelUtils, ONLY : ParallelSumNodalVector
    USE MeshBasics, ONLY : MinimalElementalSet, ReduceElementalVar
    USE CircuitUtils
    USE Zirka
@@ -3180,6 +3181,10 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
      ! Nodal heating directly uses the loads
      IF (ASSOCIATED(NJH)) THEN
        NJH % Values = Gforce(:,dofs+1)
+       ! Sum over the partitions: Gforce holds only this partition's share on the interface nodes, while a nodal
+       ! load (Temperature Load) is taken from the partition that owns the node. Before, the shares of the other
+       ! partitions were lost there (surface loss of an impedance boundary coil on 6 ranks: 4 % of its heating).
+       IF( ParEnv % PEs > 1 ) CALL ParallelSumNodalVector( Mesh, NJH % Values, NJH % Perm )
        ! Update the dofs only if it not used as the r.h.s. for the following field
        IF(.NOT. (ASSOCIATED(JH) .OR. ASSOCIATED(EL_JH))) dofs = dofs + 1
      END IF
