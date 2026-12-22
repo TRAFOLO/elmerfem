@@ -1,10 +1,12 @@
 ! Closed (full 360 degree) solid conductor in transient: a massive coil with no
-! electrodes and no W potential. The direction field is the CoilSolver cut
-! potential, normalized to unit circulation per turn by the ratio of the
-! coil's int sigma |grad W|^2 to the flux through the cut crossings.
+! electrodes and no W potential. The direction field is the gradient of one
+! CoilSolver cut potential, zero in the element layer of its cut. The DC
+! resistance comes from the field joined from both cut potentials, normalized to
+! unit circulation per turn by the ratio of the coil's int sigma |grad W|^2 to
+! the flux through the cut crossings.
 ! Reference: the open half model of the same ring, a massive coil on mesh 6459
 ! with electrodes on the symmetry plane and "Circuit Equation Voltage Factor =
-! 0.5". Its loss and field energy agree with this one to 0.52 % per step.
+! 0.5". Its loss and field energy agree with this one to 0.001 % per step.
 ! Mesh: circuits_harmonic_foil/6459 mirrored about z=0 (ElmerGrid -mirror 0 0 1).
 ! The cut plane crosses this ring once, so "Single Coil Cut" has nothing to drop
 ! here and only covers that a coil with one crossing is left alone.
@@ -167,7 +169,7 @@ Boundary Condition 1  !---- outer
    Target Boundaries(3) = $ cylinder_lateral_surface infinity_xz0 infinity_xz1
    A {e} = Real 0
 End
-Solver 6 :: Reference Norm = Real 2.67182778E-05
+Solver 6 :: Reference Norm = Real 2.65914717E-05
 Solver 6 :: Reference Norm Tolerance = Real 1E-4
 $fprintf( stderr, "TEST CASE 1\n");
 RUN

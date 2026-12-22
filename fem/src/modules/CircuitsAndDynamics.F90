@@ -1981,6 +1981,8 @@ CONTAINS
     TYPE(ValueList_t), POINTER :: Material
 
     REAL(KIND=dp) :: wBase(nn), gradv(3), WBasis(nd,3), RotWBasis(nd,3)
+    REAL(KIND=dp) :: WbaseDc(nn)
+    LOGICAL :: Closed
     INTEGER :: ncdofs, q, EdgeBasisDegree
     TYPE(Variable_t), POINTER, SAVE :: Wpot
 
@@ -2064,8 +2066,13 @@ CONTAINS
     END IF
 
     ncdofs=nd
+    Closed = .FALSE.
     IF (dim == 3) THEN
-      CALL GetCoilWBase(Element, nn, CompParams, Wbase, Wpot)
+      CALL GetCoilWBase(Element, nn, CompParams, Wbase, Wpot, &
+          CurlFree = UseCurlFreeWBase(ASolver, TransientSimulation, 0._dp))
+      ! The DC resistance of a closed coil keeps the field joined from both cuts, see GetCoilWBase.
+      Closed = ListGetLogical(CompParams, 'Coil Closed', Found)
+      IF (Closed) CALL GetCoilWBase(Element, nn, CompParams, WbaseDc)
       ncdofs=nd-nn
     END IF
 
@@ -2116,6 +2123,8 @@ CONTAINS
       val = val * Comp % VoltageFactor
 
       localConductance = ABS(val)
+      IF (Closed) localConductance = ABS(IP % s(t)*detJ*localC * Comp % VoltageFactor) * &
+          SUM(MATMUL(WbaseDc(1:nn), dBasisdx(1:nn,:))**2)
       Comp % Conductance = Comp % Conductance + localConductance
 
       CALL AddToMatrixElement(CM, vvarId, vvarId, val)
@@ -3914,6 +3923,8 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
     TYPE(ValueList_t), POINTER :: Material
 
     REAL(KIND=dp) :: wBase(nn), gradv(3), WBasis(nd,3), RotWBasis(nd,3)
+    REAL(KIND=dp) :: WbaseDc(nn)
+    LOGICAL :: Closed
     INTEGER :: ncdofs,q,EdgeBasisDegree
     REAL(KIND=dp) :: ModelDepth
     COMPLEX(KIND=dp) :: Permittivity(nn), localP
@@ -3951,8 +3962,13 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
     nd = GetElementDOFs(Indexes,Element,ASolver)
 
     ncdofs=nd
+    Closed = .FALSE.
     IF (dim == 3) THEN
-      CALL GetCoilWBase(Element, nn, CompParams, Wbase, Wpot)
+      CALL GetCoilWBase(Element, nn, CompParams, Wbase, Wpot, &
+          CurlFree = UseCurlFreeWBase(ASolver, TransientSimulation, Omega))
+      ! The DC resistance of a closed coil keeps the field joined from both cuts, see GetCoilWBase.
+      Closed = ListGetLogical(CompParams, 'Coil Closed', Found)
+      IF (Closed) CALL GetCoilWBase(Element, nn, CompParams, WbaseDc)
       ncdofs=nd-nn
     END IF
 
@@ -4052,6 +4068,8 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
       END IF
 
       localConductance = ABS(cmplx_val*localC)
+      IF (Closed) localConductance = ABS(IP % s(t)*detJ*localC * Comp % VoltageFactor) * &
+          SUM(MATMUL(WbaseDc(1:nn), dBasisdx(1:nn,:))**2)
       Comp % Conductance = Comp % Conductance + localConductance
 
       IF ( LondonEquations ) THEN

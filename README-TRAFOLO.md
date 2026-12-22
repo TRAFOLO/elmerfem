@@ -279,6 +279,27 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   Measured on four coils through two zero crossings of one of them, with a linear tolerance of
   1e-8 or tighter: the current density of the others stays within 0.002 %, against up to 400 % off
   before with `True`. Test: `CoilSolverSolidLitz`, where one ring carries 1e-15 A.
+- Closed solid coils take their direction field from one cut potential (`Coil Closed`,
+  `GetCoilWBase`, `UseCurlFreeWBase`, DEV-1754). Before, the field was joined from the two cut
+  potentials of the CoilSolver. They come from two solves, so their gradients differ a little where
+  they meet, and there the joined field had a curl. The vector potential takes up a gradient but not
+  a curl, so this drove eddy currents in proportion to the coil voltage: the loss was too high, more
+  so at higher frequency and with a core, without a message. Now a closed coil with
+  `Coil Type = massive` takes the gradient of `CoilPot` alone, zero in the element layer of its cut.
+  That field has no curl on the mesh and circulates by exactly one. Limits: the joined field stays
+  for the DC resistance and at zero frequency, where no induced field takes up the gradient part,
+  so the run still stops when the two branches disagree. It also stays, and the loss with it too
+  high, with time stepping of order 2 and above (`BDF` without `BDF Order` is order 2), where the
+  fields come from the first difference of the vector potential. The vector potential has to be free
+  in the coil: `A {e} = 0` on a face of it, `Use Lagrange Gauge` in transient or a Helmholtz
+  projection leave a wrong field in the cut layer. Foil and flat wire coils are unchanged. Measured
+  on the ring of `circuits_harmonic_massive_closed` against the open half of the same mesh: R, L and
+  loss within 0.001 % from 1 Hz to 100 kHz, against a loss 0.5 % (50 Hz), 19 % (10 kHz) and 18 times
+  (100 kHz) too high before; in transient with BDF order 1 the loss of each step within 0.005 %,
+  against up to 3 times at 10 kHz. Tests: `circuits_harmonic_massive_closed`, now also at 100 kHz,
+  and `circuits_transient_massive_closed`, both with new reference values;
+  `circuits_harmonic_massive_multiturn`, now with the DC resistance as a second norm, since its loss
+  no longer shows the conductivity fix.
 - `WPotentialSolver` (`Wsolve`) grows its rotation matrix buffer to the element it saves; on a
   mesh mixing element types (tetrahedra and wedges in a coil) it wrote past the buffer left by the
   last assembled element and corrupted the heap (DEV-1545).
