@@ -1347,7 +1347,9 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
            WvecInitHandle = .FALSE.
          END IF
        ELSE
-         CALL GetCoilWBase(Element, n, CompParams, Wbase)
+         ! The field that the circuit equations took, see Add_massive.
+         CALL GetCoilWBase(Element, n, CompParams, Wbase, &
+             CurlFree = CoilType == 'massive' .AND. UseCurlFreeWBase(pSolver, Transient, Omega))
        END IF
 
        SELECT CASE (CoilType)
@@ -3037,7 +3039,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
          IF (.NOT. Found) CircEqVoltageFactor = 1._dp
          Wbase = 0.0_dp
          ! W on this element: the mesh face may order its nodes unlike the boundary element.
-         IF (dim == 3) CALL GetCoilWBase(Element, n, CompParams, Wbase, WpotVar)
+         IF (dim == 3) CALL GetCoilWBase(Element, n, CompParams, Wbase, WpotVar, CurlFree = .TRUE.)
          ! Of a face between two partitions, the one on the side of W has it all: the other
          ! does not know W.
          IF (ShareWeight < 1.0_dp) ShareWeight = WSideShare( BElement )

@@ -1,10 +1,14 @@
 ! Closed (full 360 degree) solid conductor: a massive coil with no electrodes
-! and no W potential. The direction field is the CoilSolver cut potential,
-! normalized to unit circulation per turn by the ratio of the coil's
-! int sigma |grad W|^2 to the flux through the cut crossings.
+! and no W potential. The direction field is the gradient of one CoilSolver cut
+! potential, zero in the element layer of its cut. The DC resistance comes from
+! the field joined from both cut potentials, normalized to unit circulation per
+! turn by the ratio of the coil's int sigma |grad W|^2 to the flux through the
+! cut crossings.
 ! Reference: the open half model of the same ring, a massive coil on mesh 6459
 ! with electrodes on the symmetry plane and "Circuit Equation Voltage Factor =
-! 0.5". Its R and L agree with this one to 0.53 %.
+! 0.5". Its R and L agree with this one to 0.001 % at 50 Hz and at 100 kHz, where
+! the skin depth is 0.27 mm. With the two cut potentials joined in the solution,
+! as before UseCurlFreeWBase, R was 0.5 % and 1725 % too high.
 ! Mesh: circuits_harmonic_foil/6459 mirrored about z=0 (ElmerGrid -mirror 0 0 1).
 ! The cut plane crosses this ring once, so "Single Coil Cut" has nothing to drop
 ! here and only covers that a coil with one crossing is left alone.
@@ -168,7 +172,14 @@ Boundary Condition 1  !---- outer
    A re {e} = Real 0
    A im {e} = Real 0
 End
-Solver 6 :: Reference Norm = Real 2.18958959E-05
+Solver 6 :: Reference Norm = Real 2.17823167E-05
 Solver 6 :: Reference Norm Tolerance = Real 1E-4
 $fprintf( stderr, "TEST CASE 1\n");
+RUN
+Simulation 1 :: Angular Frequency = Real 628318.530718
+Solver 3 :: Angular Frequency = Real 628318.530718
+Solver 6 :: Filename = 6459r/dat/6459r_100k.dat
+Solver 6 :: Reference Norm = Real 8.96673047E-05
+Solver 6 :: Reference Norm Tolerance = Real 1E-4
+$fprintf( stderr, "TEST CASE 2\n");
 RUN

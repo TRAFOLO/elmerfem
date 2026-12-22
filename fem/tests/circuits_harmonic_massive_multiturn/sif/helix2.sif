@@ -9,7 +9,9 @@
 ! "Number of Turns" is not given: it does not enter the normalization of a coil
 ! that is cut once.
 ! "Coil Conductivity Fix" is on, and the CoilSolver must leave this solid coil out
-! of it (DEV-1747): applied to the coil, it raises the norm by 3.4 %.
+! of it (DEV-1747): applied to the coil, it raises the DC resistance by 3.1 %. That
+! is the norm of the second run. The loss, the norm of the first one, does not depend
+! on how the cut potential was solved.
 ! Reference: a StatCurrentSolver DC solve of the same conductor with a 0.1 mm
 ! gap in the lower stub gives R_dc = 7.187522E-04 Ohm. The source current is
 ! sqrt(2) A of amplitude, so "res: eddy current power" is I_rms^2 R = R at 50 Hz,
@@ -166,4 +168,9 @@ End
 Solver 6 :: Reference Norm = Real 7.1904011E-04
 Solver 6 :: Reference Norm Tolerance = Real 1E-4
 $fprintf( stderr, "TEST CASE 1\n");
+RUN
+Solver 6 :: Filename = helix2/dat/helix2_rdc.dat
+Solver 6 :: Show Norm Name = String "res: r_component(1)"
+Solver 6 :: Reference Norm = Real 7.1902532E-04
+$fprintf( stderr, "TEST CASE 2\n");
 RUN

@@ -916,8 +916,11 @@ CONTAINS
 ! ScalePotential applied to it. Positive component current then follows the
 ! gradient of the scaled cut potential, whatever the sign of the multiplier;
 ! the size of the circulation is as before.
+! CurlFree, for a closed solid coil where UseCurlFreeWBase allows it: CoilPot alone,
+! constant in the element layer of its cut. Its gradient has no curl on the mesh and
+! circulates by exactly one.
 !------------------------------------------------------------------------------
-  SUBROUTINE GetCoilWBase(Element, nn, CompParams, Wbase, Wpot)
+  SUBROUTINE GetCoilWBase(Element, nn, CompParams, Wbase, Wpot, CurlFree)
 !------------------------------------------------------------------------------
     IMPLICIT NONE
     TYPE(Element_t), POINTER :: Element
@@ -925,6 +928,7 @@ CONTAINS
     TYPE(ValueList_t), POINTER :: CompParams
     REAL(KIND=dp) :: Wbase(:)
     TYPE(Variable_t), POINTER, OPTIONAL :: Wpot
+    LOGICAL, OPTIONAL :: CurlFree
 
     TYPE(Variable_t), POINTER, SAVE :: PotVarA => NULL(), PotVarB => NULL(), &
         PotSelect => NULL()
@@ -933,7 +937,7 @@ CONTAINS
     INTEGER, POINTER :: NodeIndexes(:)
     REAL(KIND=dp) :: Mult, Circ
     INTEGER :: i, j
-    LOGICAL :: Found, UseB
+    LOGICAL :: Found, UseB, OnePot
     CHARACTER(*), PARAMETER :: Caller = 'GetCoilWBase'
 !------------------------------------------------------------------------------
 
@@ -963,9 +967,20 @@ CONTAINS
 
     NodeIndexes => Element % NodeIndexes
 
+    ! Why: the vector potential of a solid conductor takes up any part of W that is a
+    ! gradient, so W may be rough, as at the cut layer here, but must have no curl.
+    ! Before: the two branches below also for a solid coil. They come from two solves,
+    ! and the small difference of their gradients where they meet has a curl: it drove
+    ! eddy currents in proportion to the coil voltage. Loss of the ring with a core in
+    ! circuits_harmonic_massive_closed: +0.5 % at 50 Hz, +19 % at 10 kHz, 18 times at
+    ! 100 kHz. Limits: those of UseCurlFreeWBase, and not for the DC resistance, in
+    ! which the cut layer would be missing (Add_massive).
+    OnePot = .FALSE.
+    IF( PRESENT( CurlFree ) ) OnePot = CurlFree
+
     ! Same branch as the CoilSolver's LocalFluxMatrix: the cut of CoilPotB is
     ! elsewhere, so it is the smooth branch where PotSelect marks it.
-    UseB = .TRUE.
+    UseB = .NOT. OnePot
     DO i=1,nn
       j = PotSelect % Perm( NodeIndexes(i) )
       IF( j == 0 ) CALL Fatal(Caller,&
@@ -989,8 +1004,9 @@ CONTAINS
 
     ! The cut potential jumps by 1 but does not circulate by 1. The keyword is
     ! absent only while ComputeCoilCirculation is measuring that difference.
+    ! One potential without its cut layer circulates by the jump itself.
     Circ = ListGetConstReal( CompParams,'Coil Circulation', Found )
-    IF( Found ) Mult = Mult * Circ
+    IF( Found .AND. .NOT. OnePot ) Mult = Mult * Circ
 
     ! Why: positive current runs along -grad W, while the CoilSolver's current
     ! (what a closed stranded coil with 'Coil Use W Vector' follows) runs along
@@ -1010,8 +1026,39 @@ CONTAINS
           'closed coil component needs the CoilSolver with Coil Closed')
       Wbase(i) = -PotVar % Values(j) / ABS(Mult)
     END DO
+
+    ! The nodes of the cut layer are pinned to 0 on one side of it and to 1 on the other.
+    IF( OnePot ) THEN
+      IF( MAXVAL( Wbase(1:nn) ) - MINVAL( Wbase(1:nn) ) > 0.99_dp ) Wbase(1:nn) = 0.0_dp
+    END IF
 !------------------------------------------------------------------------------
   END SUBROUTINE GetCoilWBase
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
+! Whether a closed solid coil takes the curl free field of GetCoilWBase. Only an
+! induced field takes up the rough part of it, so not a static one. In transient
+! CalcFields forms E with the first difference of A, which leaves some of that part
+! in E if the solver steps with order 2 and above (also the default of BDF): there the
+! joined field stays, and with it the loss that is too high. Limit: A has to be free in
+! the coil. With A {e} = 0 on a face of it, "Use Lagrange Gauge" in transient or a
+! Helmholtz projection the field in the cut layer is wrong.
+!------------------------------------------------------------------------------
+  FUNCTION UseCurlFreeWBase(ASolver, Transient, Omega) RESULT(CurlFree)
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Solver_t) :: ASolver
+    LOGICAL :: Transient, CurlFree
+    REAL(KIND=dp) :: Omega
+!------------------------------------------------------------------------------
+    IF( ASolver % Variable % DOFs == 1 ) THEN
+      CurlFree = Transient .AND. ASolver % TimeOrder == 1 .AND. ASolver % Order == 1
+    ELSE
+      CurlFree = ABS(Omega) > 0.0_dp
+    END IF
+!------------------------------------------------------------------------------
+  END FUNCTION UseCurlFreeWBase
 !------------------------------------------------------------------------------
 
 
@@ -7320,6 +7367,8 @@ END FUNCTION isComponentName
 ! is still measured at the crossings of one branch's layer. Their ratio is
 ! therefore the resistance of the whole loop over the resistance of the loop
 ! minus that layer, 1.02-1.05, which is what the composite field ramps through.
+! It scales the composite field only, which the coil keeps for its DC resistance
+! and where UseCurlFreeWBase is false.
 !
 ! One crossing only. The CoilSolver pins the cut potential at every crossing of
 ! the cut plane, so with several crossings each segment between them is a
@@ -7421,8 +7470,8 @@ END FUNCTION isComponentName
     ! The identity holds for the conductivity the cut potential was solved with,
     ! and the circulation below reads the material 'Electric Conductivity'. A
     ! CoilSolver that solves with another conductivity biases the measurement:
-    ! 'Coil Conductivity Fix' iterates it towards a uniform current density (loss
-    ! 0.9 to 3.4 % off in the solid coils measured), unity, another keyword or a tensor
+    ! 'Coil Conductivity Fix' iterates it towards a uniform current density (DC
+    ! resistance of a two turn helix 3.1 % too high), unity, another keyword or a tensor
     ! by an amount that depends on how non-uniform the material is. The CoilSolver
     ! is found by its procedure, as 'Coil Closed' may sit in the Components only.
     ! With 'Single Coil Cut', or when the SIF does not give the key of the fix, it
@@ -7614,8 +7663,9 @@ END FUNCTION isComponentName
       END IF
     END IF
 
-    ! Where the two branches meet, the direction field jumps by as much as they
-    ! disagree, and at high frequency that jump drives spurious eddy currents.
+    ! The DC resistance comes from the field joined from both branches, so it is
+    ! off by up to about half of what they disagree by. The currents come from that
+    ! field only where UseCurlFreeWBase is false.
     MaxMismatch = GetConstReal(CompParams, 'Coil Cut Disagreement Limit', GotLimit)
     IF (.NOT. GotLimit) MaxMismatch = MIN(MAX(MinCutBranchMismatch, &
         CutLayerShareMismatch * (Circ - 1._dp)), MaxCutBranchMismatch)
@@ -7634,7 +7684,8 @@ END FUNCTION isComponentName
           ' of the loop resistance, that of branch B '//TRIM(ADJUSTL(Num(6)))// &
           ', and a layer that runs along the wire takes a large share. '// &
           'One of the two cuts is not a cross section of the wire, '// &
-          'and the current density where the branches meet would be wrong. Unless "Coil '// &
+          'and the DC resistance, with time stepping of order 2 and above also the '// &
+          'loss, would be wrong. Unless "Coil '// &
           'Tangent" is given, the CoilSolver chooses the cut of a coil with "Single Coil Cut" '// &
           'itself and lists the half planes it tried at info level 5; "Coil Tangent" and '// &
           '"Coil Center" in the component set it by hand. A mesh much coarser or graded '// &
