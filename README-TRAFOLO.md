@@ -32,7 +32,11 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   evaluates any dependency at the frequency.
 - `LoadFields` logs the harmonic result files as a count and first / last index; the full list
   overran the message line at 64 frequencies ("End of record", DEV-1157). Test:
-  `loadfields_many_harmonics`. Test `circuits_transient_stranded_foster_ladder` pins the stranded
+  `loadfields_many_harmonics`. When the result files hold `Nodal Joule Heating`, it sums that nodal
+  load [W] over the harmonics too, for a heat equation with `Temperature Load = Equals "Nodal Joule
+  Heating"`: the loss of an impedance boundary coil sits on its surface and is in no elemental field,
+  so it was missing from `LoadWkg` and the coil stayed cold. Without that output variable nothing
+  changes. Same test. Test `circuits_transient_stranded_foster_ladder` pins the stranded
   reluctivity Foster ladder of order 2 and 4 (equal ladders agree, BDF2, trapezoid edges, start-up,
   two coils of different order in one model).
 - `StatElecSolve` (the vectorized solver, `StatElecSolveVec` before the upstream sync) — thin-layer
@@ -224,6 +228,13 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   `circuits_harmonic_stranded_closed_check` (normal 10 degrees off runs; stale normal and the square
   loop stop on the jump, wrong area on the window), `circuits_harmonic_closed_series_sense`
   (stranded ring with the key).
+- `MagnetoDynamicsCalcFields` sums `Nodal Joule Heating` (`Calculate Nodal Heating`) over the
+  partitions. It held this partition's share on the interface nodes, while a nodal load is taken from
+  the partition that owns the node, so a parallel heat solve lost the rest: 4 % of the heating of an
+  impedance boundary coil on 6 ranks. A result output or a sum of the variable that added up the
+  shares itself now counts the interface nodes twice. Limit: at a node shared with another conductor
+  the value also holds that conductor's loss. Test: case `heat` of
+  `mgdyn_harmonic_impedanceBC_circuit_loss`, serial and 4 ranks.
 - `CoilSolver` skips a coil set on boundaries (DEV-491). A coil component with `Master BCs` and
   neither `Master Bodies` nor `Body`, such as a massive coil with the impedance boundary, stopped
   the run ("Coil fitting requires > Master Bodies <"), so it could not share a model with a closed
