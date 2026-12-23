@@ -9,7 +9,11 @@ under **GPL-2.0+/LGPL-2.1**, identical to upstream Elmer (see `LICENSE.md`, `lic
 TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
 `fem/src/modules/` and `fem/src/`):
 
-- Upstream sync (DEV-1522): upstream `devel` of 2026-11-30 is merged in. Upstream renamed two solvers
+- Upstream sync (DEV-1522): upstream `devel` of 2026-12-17 (328fe4184) is merged in. `Linear System Residual
+  Check Interval` defaults to 0 here, as before that merge; upstream has -1, which confirms every
+  iterative solve with the true residual and ended heat solves as NOT CONVERGED although the temperature
+  was right, because their true residual levels off above the tolerance. In the sync before (`devel`
+  of 2026-11-30) upstream renamed two solvers
   that TRAFOLO calls: `"HeatSolve" "HeatSolver"` and `"StatElecSolve" "StatElecSolver"` are now the
   vectorized solvers, and the former ones are `HeatSolveLegacy` and `StatElecSolveLegacy`, reached
   with `Legacy Assembly = Logical True` (both are kept in the bundle). The conjugate heat transfer

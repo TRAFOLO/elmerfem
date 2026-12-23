@@ -281,7 +281,23 @@ MODULE Types
   END TYPE Cudss_t
 #endif
 
+  ! Real ILU factors split into separate L and U arrays ('Linear System ILU Split Factors', on by default),
+  ! so that both triangular solves read their factor contiguously and forward in memory.
+  ! Row i of L is LPtr(i):LPtr(i+1)-1 (strictly lower part). U is stored with the rows in
+  ! reverse order: row i is UPtr(i+1):UPtr(i)-1, first the pre-inverted diagonal, then the
+  ! strictly upper part. Only one of the value arrays is allocated: real or complex,
+  ! double or single precision.
+  TYPE ILUSplit_t
+    INTEGER, ALLOCATABLE :: LPtr(:), LCols(:), UPtr(:), UCols(:)
+    REAL(KIND=dp), ALLOCATABLE :: LVals(:), UVals(:)
+    REAL(KIND=4), ALLOCATABLE :: LVals4(:), UVals4(:)
+    COMPLEX(KIND=dp), ALLOCATABLE :: CLVals(:), CUVals(:)
+    COMPLEX(KIND=4), ALLOCATABLE :: CLVals4(:), CUVals4(:)
+  END TYPE ILUSplit_t
+
   TYPE Matrix_t
+    ! PrecMatrix: matrix factorized by the "direct" preconditioner (VankaCreate.F90)
+    TYPE(Matrix_t), POINTER :: PrecMatrix => NULL()
     TYPE(Matrix_t), POINTER :: Child => NULL(), Parent => NULL(), CircuitMatrix => NULL(), &
         ConstraintMatrix=>NULL(), EMatrix=>NULL(), AddMatrix=>NULL(), CollectionMatrix=>NULL()
 
@@ -298,6 +314,13 @@ MODULE Types
 
     INTEGER :: Subband, FORMAT, SolveCount, Comm=-1
     LOGICAL :: Ordered, Lumped, Symmetric, COMPLEX, DGMatrix, Cholesky
+    ! Real matrix whose unknowns come in (re,im) pairs, e.g. the real form of a complex
+    ! problem with a conj() term. Keeps the 2x2 pair structure like COMPLEX does; only the
+    ! linear solvers differ (a complex factorization takes the complex-linear part).
+    LOGICAL :: RealComplex = .FALSE.
+    ! True once a multigrid solve has built its hierarchy for this (top level) matrix;
+    ! only then may a caller ask the multigrid to reuse it for an unchanged matrix.
+    LOGICAL :: MGReady = .FALSE.
 
     INTEGER :: ProjectorBC,ProjectorType
 
@@ -314,6 +337,9 @@ MODULE Types
 
     REAL(KIND=dp),  POINTER CONTIG :: Values(:)=>NULL(), ILUValues(:)=>NULL(), &
                DiagScaling(:) => NULL(), TValues(:) => NULL(), Values_im(:) => NULL()
+    ! Optional single precision copy of ILUValues used in the triangular solves
+    ! ('Linear System ILU Single Precision'):
+    REAL(KIND=4),  POINTER CONTIG :: ILUValues4(:)=>NULL()
 
     REAL(KIND=dp), ALLOCATABLE :: extraVals(:)
     REAL(KIND=dp) :: RhsScaling=1.0_dp, AveScaling=1.0_dp
@@ -374,11 +400,17 @@ MODULE Types
     TYPE(C_FUNPTR) :: MatVecSubr = C_NULL_FUNPTR
 
     INTEGER, POINTER CONTIG :: ILURows(:)=>NULL(),ILUCols(:)=>NULL(),ILUDiag(:)=>NULL()
+    ! Row ranges ILUBlocks(k):ILUBlocks(k+1)-1 of a block diagonal incomplete factorization
+    ! ('Linear System ILU Blocks'); the triangular solves then run the blocks in parallel.
+    INTEGER, ALLOCATABLE :: ILUBlocks(:)
+    TYPE(ILUSplit_t), ALLOCATABLE :: ILUSplit
 
 !   For Complex systems, not used yet!:
 !   -----------------------------------
     COMPLEX(KIND=dp), POINTER :: CRHS(:)=>NULL(),CForce(:,:)=>NULL()
     COMPLEX(KIND=dp),  POINTER :: CValues(:)=>NULL(),CILUValues(:)=>NULL()
+    ! Optional single precision copy of CILUValues ('Linear System ILU Single Precision'):
+    COMPLEX(KIND=4),  POINTER :: CILUValues4(:)=>NULL()
     COMPLEX(KIND=dp),  POINTER :: CMassValues(:)=>NULL(),CDampValues(:)=>NULL()
 
 !   Optional block CRS view of a complex matrix: NumberOfRows/2 block rows and
@@ -399,7 +431,8 @@ MODULE Types
 ! For Flux Corrected Transport
     REAL(KIND=dp), POINTER :: FCT_D(:) => NULL()
     REAL(KIND=dp), POINTER :: MassValuesLumped(:) => NULL()
-
+    REAL(KIND=dp), POINTER :: FCT_W(:) => NULL()
+    
     ! For modified krylov methods where parts of dofs are not included
     LOGICAL, POINTER :: SkipMask(:) => NULL()
 
@@ -949,6 +982,9 @@ MODULE Types
      TYPE(Projector_t), POINTER :: Next=>NULL()
      TYPE(Mesh_t), POINTER :: Mesh=>NULL()
      TYPE(Matrix_t), POINTER :: Matrix=>NULL(), TMatrix=>NULL()
+     ! The basis used in creating the projector, so that a projector created
+     ! for edge (or nodal) fields is not reused for nodal (or edge) fields:
+     LOGICAL :: EdgeBasis = .FALSE., PiolaT = .FALSE.
    END TYPE Projector_t
 
 

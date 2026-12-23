@@ -216,10 +216,14 @@ CONTAINS
 !------------------------------------------------------------------------------
 
     IF ( FirstTime ) THEN
-      Avacuum = GetConstReal( CurrentModel % Constants, &
-              'Permeability of Vacuum', Found )
-      IF (.NOT. Found ) Avacuum = PI * 4.0d-7
-      FirstTime = .FALSE.
+      !$omp critical(reluctivity_r_init)
+      IF ( FirstTime ) THEN
+        Avacuum = GetConstReal( CurrentModel % Constants, &
+                'Permeability of Vacuum', Found )
+        IF (.NOT. Found ) Avacuum = PI * 4.0d-7
+        FirstTime = .FALSE.
+      END IF
+      !$omp end critical(reluctivity_r_init)
     END IF
 
     Acoef(1:n) = GetReal( Material, 'Relative Permeability', Found )
@@ -258,10 +262,14 @@ CONTAINS
 !------------------------------------------------------------------------------
 
     IF ( FirstTime ) THEN
-      Avacuum = GetConstReal( CurrentModel % Constants, &
-              'Permeability of Vacuum', Found )
-      IF(.NOT. Found ) Avacuum = PI * 4.0d-7
-      FirstTime = .FALSE.
+      !$omp critical(reluctivity_c_init)
+      IF ( FirstTime ) THEN
+        Avacuum = GetConstReal( CurrentModel % Constants, &
+                'Permeability of Vacuum', Found )
+        IF(.NOT. Found ) Avacuum = PI * 4.0d-7
+        FirstTime = .FALSE.
+      END IF
+      !$omp end critical(reluctivity_c_init)
     END IF
 
     Acoef(1:n) = GetReal( Material, 'Relative Permeability', Found )
@@ -988,14 +996,18 @@ CONTAINS
 !------------------------------------------------------------------------------
 
     IF ( FirstTime ) THEN
-      nu_vacuum = GetConstReal( CurrentModel % Constants, &
-              'Permeability of Vacuum', Found )
-      IF (.NOT. Found ) THEN
-        nu_vacuum = 1.0d0/(PI * 4.0d-7)
-      ELSE
-        nu_vacuum =  1.0d0/nu_vacuum
+      !$omp critical(reluctivity_tensor_r_init)
+      IF ( FirstTime ) THEN
+        nu_vacuum = GetConstReal( CurrentModel % Constants, &
+                'Permeability of Vacuum', Found )
+        IF (.NOT. Found ) THEN
+          nu_vacuum = 1.0d0/(PI * 4.0d-7)
+        ELSE
+          nu_vacuum =  1.0d0/nu_vacuum
+        END IF
+        FirstTime = .FALSE.
       END IF
-      FirstTime = .FALSE.
+      !$omp end critical(reluctivity_tensor_r_init)
     END IF
 
     CALL GetRealArray( Material, Acoef, 'Reluctivity', Found )
@@ -1021,21 +1033,26 @@ CONTAINS
     LOGICAL, INTENT(OUT) :: Found
 !-------------------------------------------------------------------------------
     LOGICAL :: Found_im
-    REAL(KIND=dp), POINTER :: work(:,:,:) => NULL()
+    REAL(KIND=dp), POINTER :: work(:,:,:)
     INTEGER :: n1, n2, n3
     REAL(KIND=dp), SAVE :: nu_vacuum
     LOGICAL, SAVE :: FirstTime = .TRUE.
 !------------------------------------------------------------------------------
+    NULLIFY(work)
 
     IF ( FirstTime ) THEN
-      nu_vacuum = GetConstReal( CurrentModel % Constants, &
-              'Permeability of Vacuum', Found )
-      IF (.NOT. Found ) THEN
-        nu_vacuum = 1.0d0/(PI * 4.0d-7)
-      ELSE
-        nu_vacuum =  1.0d0/nu_vacuum
+      !$omp critical(reluctivity_tensor_c_init)
+      IF ( FirstTime ) THEN
+        nu_vacuum = GetConstReal( CurrentModel % Constants, &
+                'Permeability of Vacuum', Found )
+        IF (.NOT. Found ) THEN
+          nu_vacuum = 1.0d0/(PI * 4.0d-7)
+        ELSE
+          nu_vacuum =  1.0d0/nu_vacuum
+        END IF
+        FirstTime = .FALSE.
       END IF
-      FirstTime = .FALSE.
+      !$omp end critical(reluctivity_tensor_c_init)
     END IF
 
     IF (ASSOCIATED(Acoef)) DEALLOCATE(Acoef)
