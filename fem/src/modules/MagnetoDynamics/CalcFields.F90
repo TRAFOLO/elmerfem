@@ -741,6 +741,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
    REAL(KIND=dp), ALLOCATABLE :: ComponentFluxLinkage(:,:)
 
    REAL(KIND=dp), ALLOCATABLE :: ThinLineCrossect(:),ThinLineCond(:),SheetThickness(:)
+   REAL(KIND=dp) :: LayerCond(27)
 
    REAL(KIND=DP), POINTER :: Cwrk(:,:,:)=>NULL(), Cwrk_im(:,:,:)=>NULL()
 
@@ -2984,8 +2985,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
        END IF
        IF (.NOT. ActiveBoundaryElement(Element)) CYCLE
 
-       C_ip = ListGetCReal(BC, 'Layer Electric Conductivity', Found)
-       IF(.NOT. Found) CYCLE
+       IF(.NOT. ListCheckPresent(BC, 'Layer Electric Conductivity')) CYCLE
 
        mu_r = ListGetCReal(BC, 'Layer Relative Permeability', Found)
        IF (.NOT. Found) mu_r = 1.0_dp
@@ -3007,6 +3007,9 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
        n = GetElementNOFNodes(Element)
        nd = GetElementNOFDOFs(uElement=Element, uSolver=pSolver)
        np = n ! Note: the scalar potential should be present by default in the time-harmonic case
+
+       ! per node, as the field solver has it (it may follow the temperature)
+       LayerCond(1:n) = GetReal(BC, 'Layer Electric Conductivity', Found, Element)
 
        CALL GetVectorLocalSolution(SOL, Pname, uElement=Element, uSolver=pSolver)
        CALL GetElementNodes(Nodes, Element)
@@ -3059,6 +3062,7 @@ END SUBROUTINE MagnetoDynamicsCalcFields_Init
                EdgeBasis = Wbasis, RotBasis = RotWBasis, USolver = pSolver )
          END IF
 
+         C_ip = SUM(Basis(1:n) * LayerCond(1:n))
          val = SQRT(2.0_dp/(C_ip * Omega * 4.0d0 * PI * 1d-7 * mu_r)) ! The layer thickness
          Zs = CMPLX(1.0_dp, 1.0_dp, KIND=dp) / (C_ip*val)
 
