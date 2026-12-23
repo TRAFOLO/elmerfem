@@ -7,6 +7,7 @@ IF(HAVE_MUMPS)
   CONFIGURE_FILE(windings.sif windings.sif COPYONLY)
   CONFIGURE_FILE(bulk.sif bulk.sif COPYONLY)
   CONFIGURE_FILE(heat.sif heat.sif COPYONLY)
+  CONFIGURE_FILE(varying.sif varying.sif COPYONLY)
 
   file(COPY ELMERSOLVER_STARTINFO coax.grd DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/")
 

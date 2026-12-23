@@ -250,6 +250,13 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   shares itself now counts the interface nodes twice. Limit: at a node shared with another conductor
   the value also holds that conductor's loss. Test: case `heat` of
   `mgdyn_harmonic_impedanceBC_circuit_loss`, serial and 4 ranks.
+- `Layer Electric Conductivity` of the impedance boundary may vary over the boundary, for example with
+  the temperature (`Variable Temperature`). `WhitneyAVHarmonicSolver`, `CircuitsAndDynamicsHarmonic` and
+  `MagnetoDynamicsCalcFields` read it with `GetConstReal`, so a varying value stopped the run with
+  `ListGetConstReal: Constant cannot depend on variables`, and a coil with this boundary kept its cold
+  resistance through temperature iterations. The matrix takes it at the integration points; a
+  constant value gives the results it gave before. Limit: `Layer Relative Permeability` is still read
+  as a constant. Test: case `varying` of `mgdyn_harmonic_impedanceBC_circuit_loss`, serial and 4 ranks.
 - `CoilSolver` skips a coil set on boundaries (DEV-491). A coil component with `Master BCs` and
   neither `Master Bodies` nor `Body`, such as a massive coil with the impedance boundary, stopped
   the run ("Coil fitting requires > Master Bodies <"), so it could not share a model with a closed

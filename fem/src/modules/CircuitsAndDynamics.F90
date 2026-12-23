@@ -4027,7 +4027,8 @@ SUBROUTINE CircuitsAndDynamicsHarmonic( Model,Solver,dt,TransientSimulation )
     BC => GetBC( Element )
     skinBc = .FALSE.
     IF ( ASSOCIATED(BC) ) THEN
-      SkinCond = GetConstReal( BC, 'Layer Electric Conductivity', SkinBc)
+      ! per node, as the field solver has it (it may follow the temperature)
+      SkinCond = GetReal( BC, 'Layer Electric Conductivity', SkinBc, Element)
       IF ( SkinBc ) THEN
         muVacuum = 4 * PI * 1d-7
         imu = CMPLX(0.0_dp, 1.0_dp, KIND=dp)

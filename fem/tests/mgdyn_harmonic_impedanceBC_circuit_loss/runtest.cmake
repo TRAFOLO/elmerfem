@@ -6,7 +6,7 @@ IF(MPIEXEC_NTASKS GREATER 1)
 ENDIF()
 execute_process(COMMAND ${ELMERGRID_BIN} 2 2 coax -metiskway ${MPIEXEC_NTASKS} 3 -partdual -nooverwrite)
 execute_process(COMMAND ${ELMERGRID_BIN} 2 2 coax2 -metiskway ${MPIEXEC_NTASKS} 3 -partdual -nooverwrite)
-FOREACH(case loss factor windings bulk heat)
+FOREACH(case loss factor windings bulk heat varying)
   FILE(WRITE ELMERSOLVER_STARTINFO "${case}.sif
 ")
   RUN_ELMER_TEST()

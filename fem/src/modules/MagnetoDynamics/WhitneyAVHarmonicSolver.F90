@@ -736,7 +736,9 @@ CONTAINS
          IF (.NOT. Found) MuParameter = 1.0_dp ! if not found default to "air" property
          CALL LocalMatrixAirGapBC(MASS,STIFF,FORCE,LOAD,GapLength,MuParameter,Element,n,nd )
        ELSE
-         SkinCond = GetConstReal( BC, 'Layer Electric Conductivity', Found)
+         ! Per node, so that it may follow the temperature like the conductivity of a body.
+         ! It was read as a constant: temperature iterations left the surface resistance unchanged.
+         SkinCond(1:n) = GetReal( BC, 'Layer Electric Conductivity', Found, Element)
          IF (ANY(ABS(SkinCond(1:n)) > AEPS)) THEN
            MuParameter = GetConstReal( BC, 'Layer Relative Permeability', Found)
            ComponentId=GetInteger( BC, 'Component', CircuitDrivenBC)
