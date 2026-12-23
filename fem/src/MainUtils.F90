@@ -459,6 +459,7 @@ CONTAINS
 !------------------------------------------------------------------------------
     TYPE(ValueList_t), POINTER :: Params
     LOGICAL :: Found, Parallel
+    INTEGER :: k
     CHARACTER(:), ALLOCATABLE :: str
 !------------------------------------------------------------------------------
 
@@ -566,14 +567,25 @@ CONTAINS
         CALL Fatal('CheckLinearSolverOptions','Trilinos implementation was obsolite and has been romoved!')
       END IF
 
-      ! Naming replacement: 'cholesky' for 'symmetric ILU'
+      ! Naming replacement: 'cholesky[n]' or 'ic[n]' for 'symmetric ILU[n]'
       str = ListGetString(Params, 'Linear System Preconditioning', Found)
+      k = 0
       IF ( LEN_TRIM(str) >= 8 ) THEN
-        IF( str(1:8) == 'cholesky') THEN
-          CALL ListAddString(Params, 'Linear System Preconditioning', 'ilu'//TRIM(str(9:)) )
-          CALL ListAddLogical(Params, 'Linear System Symmetric', .TRUE.)
-          CALL ListAddLogical(Params, 'Linear System Symmetric ILU', .TRUE.)
+        IF( str(1:8) == 'cholesky') k = 8
+      END IF
+      IF ( k == 0 .AND. LEN_TRIM(str) >= 2 ) THEN
+        IF( str(1:2) == 'ic' ) THEN
+          IF( LEN_TRIM(str) == 2 ) THEN
+            k = 2
+          ELSE IF( VERIFY(TRIM(str(3:)), '0123456789') == 0 ) THEN
+            k = 2
+          END IF
         END IF
+      END IF
+      IF ( k > 0 ) THEN
+        CALL ListAddString(Params, 'Linear System Preconditioning', 'ilu'//TRIM(str(k+1:)) )
+        CALL ListAddLogical(Params, 'Linear System Symmetric', .TRUE.)
+        CALL ListAddLogical(Params, 'Linear System Symmetric ILU', .TRUE.)
       END IF
 
     END IF
@@ -2155,6 +2167,8 @@ CONTAINS
         IF (ASSOCIATED(Solver % Matrix)) THEN
           Nrows = Solver % Matrix % NumberOfRows
           CALL Info(Caller,'Number of rows in CRS matrix: '//I2S(Nrows),Level=12)
+          ! Real system with (re,im) pairs of unknowns, e.g. the real form of a complex problem
+          Solver % Matrix % RealComplex = ListGetLogical( Solver % Values,'Linear System Real Complex', Found )
         END IF
 
         ! Check if mesh colouring is needed by the solver
@@ -5686,7 +5700,7 @@ CONTAINS
      LOGICAL :: ApplyMortar, FoundMortar, SlaveNotParallel, Parallel, UseOrigMesh
      TYPE(Matrix_t), POINTER :: CM, CM0, CM1, CMP
      TYPE(Mesh_t), POINTER :: Mesh
-     LOGICAL :: DoBC, DoBulk
+     LOGICAL :: DoBC, DoBulk, ChangedActiveParts
      CHARACTER(*), PARAMETER :: Caller="SingleSolver"
 #if defined(ELMER_HAVE_MPIF_HEADER)
      INCLUDE "mpif.h"
@@ -5755,9 +5769,6 @@ CONTAINS
      IF ( Parallel .AND. .NOT. SlaveNotParallel ) THEN
        ! Set the communicator and active info partitions.
 
-BLOCK
-       LOGICAL :: ChangedActiveParts
-
        ChangedActiveParts = .FALSE.
 
        !block partitions containing ONLY halos
@@ -5774,18 +5785,18 @@ BLOCK
        END IF
 
        IF ( ASSOCIATED(Solver  % Matrix) ) THEN
-          IF ( ASSOCIATED(Solver  % Matrix % ParMatrix) ) THEN
-            CALL SetMatrixParEnv( Solver % Matrix )
-          END IF
+         IF ( ASSOCIATED(Solver  % Matrix % ParMatrix) ) THEN
+           CALL SetMatrixParEnv( Solver % Matrix )
+         END IF
        END IF
 
        CALL ParallelActive( MeActive )
        n = COUNT(ParEnv % Active)
-
+       
        IF ( n>0 .AND. n<ParEnv % PEs ) THEN
          IF ( ASSOCIATED(Solver % Matrix) ) THEN
            IF ( Solver % Matrix % Comm /= ELMER_COMM_WORLD .AND. Solver % Matrix % Comm /= MPI_COMM_NULL ) &
-             CALL MPI_Comm_Free( Solver % Matrix % Comm, ierr )
+               CALL MPI_Comm_Free( Solver % Matrix % Comm, ierr )
          END IF
 
          CALL MPI_Comm_group( ELMER_COMM_WORLD, group_world, ierr )
@@ -5800,7 +5811,7 @@ BLOCK
          CALL MPI_Group_incl( group_world, n, memb, group_active, ierr)
          DEALLOCATE(memb)
          CALL MPI_Comm_create( ELMER_COMM_WORLD, group_active, &
-                 comm_active, ierr)
+             comm_active, ierr)
 
          M => Solver % Matrix
          DO WHILE(ASSOCIATED(M))
@@ -5853,15 +5864,33 @@ BLOCK
        ! IF (.NOT. ASSOCIATED(Solver % Matrix) ) RETURN
        ! or some such .... )
 
-       IF(.NOT. MeActive .AND. n>0) RETURN
-END BLOCK
+       IF(.NOT. MeActive .AND. n>0) THEN
+
+         ! Special slot for passive partition to allocate stuff that is on other partitions.
+         ! This can be useful in rare cases when we cannot use the _init section for all partitions.
+         ! Only active partitions with some matrix actually visit the primary solver. 
+         !------------------------------------------------------------------------------------------
+         BLOCK
+           CHARACTER(LEN=MAX_NAME_LEN) :: ProcName
+           LOGICAL :: PostActive
+
+           ProcName = ListGetString( Solver % Values,'Procedure', Found )
+           SolverAddr = GetProcAddr( TRIM(ProcName)//'_passive', abort=.FALSE. )
+           IF( C_ASSOCIATED(SolverAddr) ) THEN
+             CALL Info(Caller,'Calling passive solver for allocation!',Level=10)
+             CALL ExecSolver( SolverAddr, Model, Solver, dt, TransientSimulation)
+           END IF
+         END BLOCK
+         
+         RETURN
+       END IF
      END IF
 
-     !IF( ListGetLogical( Solver % Values,'SplitFEM',Found ) ) GOTO 1
-
+    
      IF ( ASSOCIATED(Solver % Matrix) ) THEN
        IF ( Parallel .AND. MeActive ) THEN
          IF ( ASSOCIATED(Solver % Mesh % ParallelInfo % GInterface) ) THEN
+
            ParEnv % ActiveComm = Solver % Matrix % Comm
 
            IF (.NOT. ASSOCIATED(Solver % Matrix % ParMatrix) ) &

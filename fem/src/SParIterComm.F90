@@ -48,7 +48,7 @@ MODULE SParIterComm
 
 !$ USE omp_lib ! conditionally, for the thread ids in the inner products below
 
-  USE LoadMod, ONLY : RealTime
+  USE LoadMod, ONLY : RealTime, ElmerHwlocNoGL
   USE Messages
   USE SParIterGlobals
 
@@ -204,6 +204,10 @@ CONTAINS
     ParEnv % ExternalInit = .FALSE.
 
     ierr = 0
+
+    ! Keep hwloc (inside MPI_Init) from probing X displays; see Load.c.
+    CALL ElmerHwlocNoGL()
+
 #ifdef _OPENMP
     req = MPI_THREAD_FUNNELED
     CALL MPI_Init_Thread(req, prov, ierr)
@@ -1810,13 +1814,21 @@ CONTAINS
       grevorder(gorder(i)) = i
     END DO
 
-    ! adapt face indexes of the bulk elements
-    ! to the changed order of faces-array:
-    ! ---------------------------------------
-    DO i=1,Mesh % NumberOfBulkElements
+    ! Adapt face indexes of the bulk & boundary elements
+    ! to the changed order of faces-array. A boundary face element
+    ! gets its own face as its face index (FindMeshFaces3D), which is
+    ! used by mGetElementDOFs to find the face DOFs (leaving
+    ! it out would make the face DOFs of boundary elements point to
+    ! unrelated faces). Unassigned (zero) entries are retained.
+    ! ---------------------------------------------------------------
+    DO i=1,Mesh % NumberOfBulkElements+Mesh % NumberOfBoundaryElements
       Element => Mesh % Elements(i)
-      j = Element % Type % NumberOfFaces
-      Element % FaceIndexes(1:j)=grevorder(Element % FaceIndexes(1:j))
+      IF (.NOT. ASSOCIATED(Element % FaceIndexes)) CYCLE
+      j = MIN(Element % Type % NumberOfFaces, SIZE(Element % FaceIndexes))
+      DO k=1,j
+        IF (Element % FaceIndexes(k) > 0) &
+            Element % FaceIndexes(k) = grevorder(Element % FaceIndexes(k))
+      END DO
     END DO
 
     !

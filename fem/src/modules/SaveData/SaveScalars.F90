@@ -189,8 +189,9 @@ SUBROUTINE SaveScalars( Model,Solver,dt,TransientSimulation )
   LOGICAL :: SlicesReduce, TimesReduce, DoIt
   INTEGER :: PrevComm, CommRank, CommSize, nSlices, nTimes
   REAL(KIND=dp) :: Vals(100)
-  LOGICAL :: GotEigen, GotEdge
-  INTEGER :: NoVals, nImported
+  LOGICAL :: GotEigen, GotEdge, EigenActive
+  INTEGER :: NoVals, nImported, nEigenActive
+  COMPLEX(KIND=dp) :: EigVal
   CHARACTER(LEN=MAX_NAME_LEN), ALLOCATABLE :: ImportedNames(:)
   CHARACTER(*), PARAMETER :: Caller = 'SaveScalars'
 
@@ -957,16 +958,39 @@ SUBROUTINE SaveScalars( Model,Solver,dt,TransientSimulation )
       IF( ListGetLogical( Model % Solvers(i) % Values,'Linear System Solver Disabled',GotIt ) ) CYCLE
 
       IF ( Model % Solvers(i) % NOFEigenValues > 0 ) THEN
+
+        ! In parallel the eigen solver may not have been active in all partitions
+        ! (e.g. when it is solved over a subset of the mesh). The eigenvalues are then
+        ! left zero in such partitions, so take them from those which were active.
+        ! Otherwise the values (and the norm) would depend on the partition.
+        ! The solver's matrix cannot tell the active partitions since it may have
+        ! been freed already (e.g. by EMPort), so check for nonzero eigenvalues.
+        EigenActive = .FALSE.
+        nEigenActive = 1
+        IF( ParEnv % PEs > 1 ) THEN
+          EigenActive = ANY( ABS( Model % Solvers(i) % Variable % EigenValues( &
+              1:Model % Solvers(i) % NOFEigenValues ) ) > 0.0_dp )
+          nEigenActive = 0
+          IF( EigenActive ) nEigenActive = 1
+          nEigenActive = ParallelReduction( nEigenActive )
+        END IF
+
         DO k = 1, Model % Solvers(i) % NOFEigenValues
 
-          Val = REAL( Model % Solvers(i) % Variable % EigenValues(k) )
+          EigVal = Model % Solvers(i) % Variable % EigenValues(k)
+          IF( ParEnv % PEs > 1 .AND. nEigenActive > 0 ) THEN
+            IF( .NOT. EigenActive ) EigVal = CMPLX( 0.0_dp, 0.0_dp, KIND=dp )
+            EigVal = ParallelReduction( EigVal ) / nEigenActive
+          END IF
+
+          Val = REAL( EigVal )
           l = l + 1
 
           IF ( SaveEigenValue ) THEN
             WRITE( Name, '("eigen: Re value ", I0)' ) k
             CALL AddToSaveList(TRIM(Name), Val)
             IF( ComplexEigenValues ) THEN
-              Val2 = AIMAG( Model % Solvers(i) % Variable % EigenValues(k) )
+              Val2 = AIMAG( EigVal )
               WRITE( Name, '("eigen: Im value ", I0)' ) k
               CALL AddToSaveList(TRIM(Name), Val2)
             END IF
@@ -1700,11 +1724,19 @@ CONTAINS
         'partition neighbours checksum')
       ParOper = 'sum'
 
-    CASE('max','max abs','boundary max','boundary max abs')
+    CASE('max','boundary max')
       ParOper = 'max'
 
-    CASE('min','min abs','boundary min','boundary min abs')
+    CASE('min','boundary min')
       ParOper = 'min'
+
+      ! These return the signed value having the largest/smallest magnitude. Hence
+      ! they cannot be reduced with a plain 'max' or 'min' of the signed values.
+    CASE('max abs','boundary max abs')
+      ParOper = 'max abs'
+
+    CASE('min abs','boundary min abs')
+      ParOper = 'min abs'
 
       ! These operators should already be more of less parallel
     CASE('partitions','cpu time','wall time','cpu memory','norm','nonlin change','steady state change',&
@@ -1738,7 +1770,7 @@ CONTAINS
     LOGICAL, OPTIONAL :: CheckForDuplicates
     !------------------------------------------------------------------------
     INTEGER :: i,n
-    REAL(KIND=dp) :: ParVal
+    REAL(KIND=dp) :: ParVal, ParVal2, AbsVal
     CHARACTER(LEN=MAX_NAME_LEN) :: Str, ParOper
 
     LOGICAL, ALLOCATABLE :: TmpValuesInteger(:)
@@ -1848,6 +1880,10 @@ CONTAINS
           MPIOper = 2
         CASE('mean' )
           MPIOper = 3
+        CASE('max abs' )
+          MPIOper = 4
+        CASE('min abs' )
+          MPIOper = 5
         CASE('none' )
           MPIOper = -1
 
@@ -1857,7 +1893,26 @@ CONTAINS
 
         END SELECT
 
-        IF( MPIOper >= 0 ) THEN
+        IF( MPIOper == 4 ) THEN
+          ! Signed value of largest magnitude: it is either the global max or the global min.
+          ParVal = ParallelReduction( Val, 2 )
+          ParVal2 = ParallelReduction( Val, 1 )
+          IF( ABS(ParVal2) > ABS(ParVal) ) ParVal = ParVal2
+          Values(n) = ParVal
+          WRITE( ValueNames(n),'(A)') TRIM( ValueNames(n) )//' : mpi_max'
+        ELSE IF( MPIOper == 5 ) THEN
+          ! Signed value of smallest magnitude: find the magnitude first and then the
+          ! value among the partitions having it.
+          AbsVal = ParallelReduction( ABS(Val), 1 )
+          IF( ABS(Val) == AbsVal ) THEN
+            ParVal2 = Val
+          ELSE
+            ParVal2 = -HUGE(Val)
+          END IF
+          ParVal = ParallelReduction( ParVal2, 2 )
+          Values(n) = ParVal
+          WRITE( ValueNames(n),'(A)') TRIM( ValueNames(n) )//' : mpi_min'
+        ELSE IF( MPIOper >= 0 ) THEN
           ParVal = ParallelReduction( Val, MPIOper )
           Values(n) = ParVal
           WRITE( ValueNames(n),'(A)') TRIM( ValueNames(n) )//' : mpi_'//TRIM(ParOper)
@@ -2349,7 +2404,7 @@ CONTAINS
     REAL(KIND=dp) :: Basis(Model % MaxElementNodes)
     REAL(KIND=dp) :: EnergyTensor(3,3,Model % MaxElementNodes),&
         EnergyCoeff(Model % MaxElementNodes), ElemVals(Model % MaxElementNodes)
-    REAL(KIND=dp) :: DetJ,U,V,W,S,A,L,C(3,3),x,y,z,Vals(3),uvw(3)
+    REAL(KIND=dp) :: DetJ,U,V,W,S,A,L,C(3,3),x,y,z,Vals(100),uvw(3)
     REAL(KIND=dp) :: func, coeff, integral1, integral2, Grad(3), CoeffGrad(3)
     REAL(KIND=DP), POINTER :: Pwrk(:,:,:) => Null()
     LOGICAL :: Stat
@@ -2381,6 +2436,11 @@ CONTAINS
       Model % CurrentElement => Mesh % Elements(t)
 
       IF ( Element % TYPE % ElementCode == 101 ) CYCLE
+
+      ! Skip halo elements, they are owned and integrated by another partition.
+      IF( ParEnv % PEs > 1 ) THEN
+        IF( Element % PartIndex /= ParEnv % MyPe ) CYCLE
+      END IF
 
       IF( ElementalVar ) THEN
         PermIndexes => Element % DgIndexes

@@ -1830,10 +1830,13 @@ CONTAINS
                  Element % NodeIndexes, lFound )
           IF(PRESENT(Found)) Found=lFound
           x = xr
-          CALL ListGetRealvector( List, TRIM(Name)//' im', &
-              xr, n, Element % NodeIndexes, lFound )
-          IF(PRESENT(Found)) Found=Found.OR.lFound
-          x = CMPLX(REAL(x), xr, KIND=dp)
+          ! Most real properties have no imaginary keyword; avoid the extra scans.
+          IF ( ListCheckPrefix(List, TRIM(Name)//' im') ) THEN
+            CALL ListGetRealvector( List, TRIM(Name)//' im', &
+                xr, n, Element % NodeIndexes, lFound )
+            IF(PRESENT(Found)) Found=Found.OR.lFound
+            x = CMPLX(REAL(x), xr, KIND=dp)
+          END IF
        END IF
      END IF
   END SUBROUTINE GetComplexVector
@@ -2237,6 +2240,13 @@ CONTAINS
        EdgesDone = .FALSE.; FacesDone = .FALSE.
        IF ( ASSOCIATED( Element % EdgeIndexes ) ) THEN
          EdgesDone = .TRUE.
+         EDOFs = 0
+         IF (Solver % Def_Dofs(ElemFamily,id,2) >= 0) THEN
+           EDOFs = Solver % Def_Dofs(ElemFamily,id,2)
+         ELSE IF (Solver % Def_Dofs(ElemFamily,id,6) > 1) THEN
+! TO DO: This is not yet perfect; cf. what is done in InitialPermutation
+           EDOFs = getEdgeDOFs(Element, Solver % Def_Dofs(ElemFamily,id,6))
+         END IF
          DO j=1,Element % Type % NumberOFEdges
            Edge => Solver % Mesh % Edges( Element % EdgeIndexes(j) )
            IF (Edge % Type % ElementCode == Element % Type % ElementCode) THEN
@@ -2250,13 +2260,6 @@ CONTAINS
              END IF
            END IF
 
-           EDOFs = 0
-           IF (Solver % Def_Dofs(ElemFamily,id,2) >= 0) THEN
-             EDOFs = Solver % Def_Dofs(ElemFamily,id,2)
-           ELSE IF (Solver % Def_Dofs(ElemFamily,id,6) > 1) THEN
-! TO DO: This is not yet perfect; cf. what is done in InitialPermutation
-             EDOFs = getEdgeDOFs(Element, Solver % Def_Dofs(ElemFamily,id,6))
-           END IF
            n = n + EDOFs
          END DO
        END IF
@@ -4646,13 +4649,6 @@ CONTAINS
       END IF
     END IF
 
-
-
-    ! If flux corrected transport is used then apply the corrector to the system
-    IF( GetLogical( Params,'Linear System FCT',Found ) ) THEN
-      CALL FCT_Correction( Solver )
-    END IF
-
     IF( MonolithicSlave ) THEN
       CALL MergeSlaveSolvers( Solver, PreSolve = .FALSE.)
     END IF
@@ -5138,6 +5134,92 @@ CONTAINS
      DEALLOCATE( G, F)
 !------------------------------------------------------------------------------
   END SUBROUTINE DefaultUpdateEquationsC
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
+!> Glues the local matrix GC of a term acting on the complex conjugate of the unknown, i.e. GC*conj(x),
+!> to the global matrix of a complex system. Each entry c becomes the real 2x2 block [Re c, Im c; Im c, -Re c].
+!> The global system is then no longer complex-linear and must be solved as a real system
+!> ('Linear System Complex = False'). Only the matrix is glued; the r.h.s. goes with DefaultUpdateEquations.
+!------------------------------------------------------------------------------
+  SUBROUTINE DefaultUpdateEquationsCompConj( GC, UElement, USolver )
+!------------------------------------------------------------------------------
+     COMPLEX(KIND=dp)   :: GC(:,:)
+     TYPE(Element_t), OPTIONAL, TARGET :: UElement
+     TYPE(Solver_t),  OPTIONAL, TARGET :: USolver
+
+     TYPE(Solver_t), POINTER   :: Solver
+     TYPE(Matrix_t), POINTER   :: A
+     TYPE(Variable_t), POINTER :: x
+     TYPE(Element_t), POINTER  :: Element, P1, P2
+     REAL(KIND=dp), POINTER  CONTIG :: b(:)
+     REAL(KIND=dp), ALLOCATABLE :: G(:,:), F(:)
+     INTEGER :: i,j,n,DOFs
+     INTEGER, POINTER :: Indexes(:)
+
+     IF ( PRESENT( USolver ) ) THEN
+        Solver => USolver
+     ELSE
+        Solver => CurrentModel % Solver
+     END IF
+     A => Solver % Matrix
+     x => Solver % Variable
+     b => A % RHS
+
+     Element => GetCurrentElement( UElement )
+
+     DOFs = x % DOFs
+     Indexes => GetIndexStore()
+     n = GetElementDOFs( Indexes, Element, Solver )
+
+     IF ( ParEnv % PEs > 1 ) THEN
+       IF ( ASSOCIATED(Element % BoundaryInfo) ) THEN
+          P1 => Element % BoundaryInfo % Left
+          P2 => Element % BoundaryInfo % Right
+          IF ( ASSOCIATED(P1) .AND. ASSOCIATED(P2) ) THEN
+            IF ( P1 % PartIndex/=ParEnv % myPE .AND. &
+                 P2 % PartIndex/=ParEnv % myPE )RETURN
+
+            IF ( P1 % PartIndex/=ParEnv % myPE .OR. &
+                 P2 % PartIndex/=ParEnv % myPE ) THEN
+              GC=GC/2
+            END IF
+          ELSE IF ( ASSOCIATED(P1) ) THEN
+            IF ( P1 % PartIndex/=ParEnv % myPE ) RETURN
+          ELSE IF ( ASSOCIATED(P2) ) THEN
+            IF ( P2 % PartIndex/=ParEnv % myPE ) RETURN
+          END IF
+       ELSE IF ( Element % PartIndex/=ParEnv % myPE ) THEN
+          RETURN
+       END IF
+     END IF
+
+     ALLOCATE( G(DOFs*n,DOFs*n), F(DOFs*n) )
+     F = 0.0_dp
+
+     DO i=1,n*DOFs/2
+       DO j=1,n*DOFs/2
+         G( 2*(i-1)+1, 2*(j-1)+1 ) =  REAL( GC(i,j) )
+         G( 2*(i-1)+1, 2*(j-1)+2 ) =  AIMAG( GC(i,j) )
+         G( 2*(i-1)+2, 2*(j-1)+1 ) =  AIMAG( GC(i,j) )
+         G( 2*(i-1)+2, 2*(j-1)+2 ) = -REAL( GC(i,j) )
+       END DO
+     END DO
+
+     ! No 'Local Matrix Storage' here: it would mix this matrix with the
+     ! one of DefaultUpdateEquations for the same element.
+
+     ! If we have any antiperiodic entries we need to check them all!
+     IF( Solver % PeriodicFlipActive ) THEN
+       CALL FlipPeriodicLocalMatrix( Solver, n, Indexes, x % dofs, G )
+     END IF
+
+     CALL UpdateGlobalEquations( A,G,b,F,n,x % DOFs,x % Perm(Indexes(1:n)) )
+
+     DEALLOCATE( G, F )
+!------------------------------------------------------------------------------
+   END SUBROUTINE DefaultUpdateEquationsCompConj
 !------------------------------------------------------------------------------
 
 
