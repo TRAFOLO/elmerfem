@@ -303,13 +303,12 @@ ENDIF()
 
 # cuDSS: NVIDIA's GPU sparse direct solver.
 IF(WITH_CUDSS)
-  FIND_PACKAGE(CUDAToolkit REQUIRED)
-
   # Find cuDSS from CUDSS_ROOT.
   FIND_PACKAGE(CUDSS REQUIRED)
   SET(COMPILE_CUDSS_COMMLAYER TRUE CACHE BOOL "Compile cuDSS communication layer library. Not required if the cuDSS supplied one works.")
 
   IF(COMPILE_CUDSS_COMMLAYER)
+    FIND_PACKAGE(CUDAToolkit REQUIRED) # provides CUDA::cudart
     SET(CUDSS_COMMLAYER_SRC_MPI "${CUDSS_INCLUDE_DIR}/../src/cudss_commlayer_openmpi.cu" CACHE FILEPATH "Source file for the cuDSS MPI communication layer.")
     include(CheckLanguage)
     check_language(CUDA)
@@ -326,7 +325,7 @@ IF(WITH_CUDSS)
     SET(ELMER_CUDSS_COMMLAYER_NAME "\"libelmer_cudss_commlayer${CMAKE_SHARED_LIBRARY_SUFFIX}\"" CACHE INTERNAL "")
     set_property(TARGET elmer_cudss_commlayer PROPERTY CUDA_ARCHITECTURES native)
   ELSE()
-    SET(ELMER_CUDSS_COMMLAYER_NAME NULL INTERNAL)
+    SET(ELMER_CUDSS_COMMLAYER_NAME NULL)
   ENDIF(COMPILE_CUDSS_COMMLAYER)
 
 ENDIF()

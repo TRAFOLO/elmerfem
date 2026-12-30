@@ -126,7 +126,8 @@ Solver 5
   Procedure = "HeatSolve" "HeatSolver"
   Variable = Temperature
   Linear System Solver = Iterative
-  Linear System Iterative Method = CG
+  ! Not CG: with this weak cooling its residual can stall near 1e-8 and the iteration then breaks down
+  Linear System Iterative Method = BiCGStabL
   Linear System Preconditioning = ILU0
   Linear System Max Iterations = 5000
   Linear System Convergence Tolerance = 1.0e-10

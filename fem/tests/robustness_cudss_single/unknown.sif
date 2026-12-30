@@ -1,0 +1,21 @@
+! An unknown precision stops the run
+Header
+  Mesh DB "." "wire"
+End
+
+Simulation
+  Max Output Level = 5
+
+  Coordinate System = "Cartesian"
+  Simulation Type = Steady
+  Output Intervals(1) = 1
+  Steady State Max Iterations = 1
+
+  Coordinate Scaling = 1.0e-3
+
+  $ w = 1.0e5
+  Angular Frequency = Real $w
+End
+
+include wire_model.sif
+Solver 1 :: cuDSS Precision = String "half"

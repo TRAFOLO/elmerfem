@@ -735,6 +735,18 @@ CONTAINS
         INTEGER(KIND=AddrInt) :: cudss
      END SUBROUTINE cudss_zsolve
 
+     SUBROUTINE cudss_options(regul,maxit,tol,dropzeros,hybrid,devlimit,piveps) BIND(c,NAME="cudss_options")
+        USE Types
+        REAL(KIND=dp) :: regul, tol, devlimit, piveps
+        INTEGER :: maxit, dropzeros, hybrid
+     END SUBROUTINE cudss_options
+
+     SUBROUTINE cudss_precision(mode,regul,piveps,maxit,solverid,iscomplex) BIND(c,NAME="cudss_precision")
+        USE Types
+        REAL(KIND=dp) :: regul, piveps
+        INTEGER :: mode, maxit, solverid, iscomplex
+     END SUBROUTINE cudss_precision
+
      SUBROUTINE cudss_ffree(cudss) BIND(c,NAME="cudss_ffree")
         USE Types
         INTEGER(KIND=AddrInt) :: cudss
@@ -750,6 +762,9 @@ CONTAINS
   REAL(KIND=dp), ALLOCATABLE, TARGET :: TVals(:)
   INTEGER, ALLOCATABLE :: ZRows(:), ZCols(:)
   COMPLEX(KIND=dp), ALLOCATABLE :: ZVals(:), zb(:), zx(:)
+  REAL(KIND=dp) :: Regul, RefTol, DevLimit, PivEps, SingleRegul, SinglePivEps
+  INTEGER :: RefMax, DropZeros, Hybrid, PrecMode, SingleMax, IsComplex
+  CHARACTER(:), ALLOCATABLE :: PrecName
 
   IF ( PRESENT(Free_Fact) ) THEN
     IF ( Free_Fact ) THEN
@@ -760,6 +775,73 @@ CONTAINS
       RETURN
     END IF
   END IF
+
+  ! The gauge regularization of the A-V system: same keywords as MUMPS.
+  Regul = ListGetConstReal( Solver % Values, 'Mumps Diagonal Regularization', Found )
+  IF ( .NOT. Found ) Regul = 0.0_dp
+  IF ( .NOT. ListGetLogical( Solver % Values, 'Mumps Regularize Nodal Dofs', Found ) .AND. Found ) &
+      CALL Warn('CUDSS_SolveSystem','"Mumps Regularize Nodal Dofs = False" is not supported: all dofs are regularized')
+  RefMax = ListGetInteger( Solver % Values, 'Mumps Refinement Max Iterations', Found )
+  IF ( .NOT. Found ) RefMax = 50
+  RefTol = ListGetConstReal( Solver % Values, 'Mumps Refinement Tolerance', Found )
+  ! As with MUMPS the refinement runs until it no longer helps: stopping at the size of the
+  ! regularization leaves its error in the field energy (3e-5 for a small toroid). Do not stop at 1e-9: in a
+  ! transient planar transformer that left voltages 30 % off, with scaled residuals of 6e-11 to 6e-10.
+  IF ( .NOT. Found ) RefTol = 1.0e-15_dp
+  DropZeros = 0
+  IF ( ListGetLogical( Solver % Values, 'Mumps Drop Zeros', Found ) ) DropZeros = 1
+  ! Smaller pivots are replaced, and the refinement corrects for it. 0 keeps the default of cuDSS.
+  PivEps = ListGetConstReal( Solver % Values, 'cuDSS Pivot Epsilon', Found )
+  IF ( .NOT. Found ) PivEps = 1.0e-8_dp
+  ! Hybrid memory mode, which keeps part of the factors in host memory: by default (-1) only when the
+  ! system does not fit into the GPU. The keyword forces it on or off. The limit is the GPU memory in
+  ! GB that cuDSS may use, by default 90 % of what is free.
+  Hybrid = -1
+  IF ( ListGetLogical( Solver % Values, 'cuDSS Hybrid Memory', Found ) ) THEN
+    Hybrid = 1
+  ELSE IF ( Found ) THEN
+    Hybrid = 0
+  END IF
+  DevLimit = ListGetConstReal( Solver % Values, 'cuDSS Device Memory Limit', Found )
+  IF ( .NOT. Found ) DevLimit = 0.0_dp
+  IF ( Found .AND. DevLimit <= 0.0_dp ) &
+      CALL Fatal('CUDSS_SolveSystem','"cuDSS Device Memory Limit" must be positive (GB)')
+  IF ( Found .AND. Hybrid == 0 ) &
+      CALL Warn('CUDSS_SolveSystem','"cuDSS Device Memory Limit" has no effect with "cuDSS Hybrid Memory = False"')
+  CALL cudss_options( Regul, RefMax, RefTol, DropZeros, Hybrid, DevLimit, PivEps )
+
+  ! Factors in single precision need less GPU memory and time. The solution is still corrected in double
+  ! precision, and a solver whose solution misses the accuracy limits that way goes on with double factors.
+  PrecMode = 0
+  PrecName = ListGetString( Solver % Values, 'cuDSS Precision', Found )
+  IF ( Found ) THEN
+    SELECT CASE( PrecName )
+    CASE( 'double' )
+      PrecMode = 0
+    CASE( 'single' )
+      PrecMode = 1
+    CASE( 'auto' )      ! double for a complex system, unless its complex matrix has no imaginary parts; otherwise single
+      PrecMode = 2
+    CASE DEFAULT
+      CALL Fatal('CUDSS_SolveSystem','Unknown "cuDSS Precision": '//TRIM(PrecName)// &
+          '. Use "double", "single" or "auto".')
+    END SELECT
+  END IF
+  SingleRegul = ListGetConstReal( Solver % Values, 'cuDSS Single Regularization', Found )
+  IF ( .NOT. Found ) SingleRegul = 1.0e-6_dp
+  IF ( SingleRegul < 0.0_dp ) &
+      CALL Fatal('CUDSS_SolveSystem','"cuDSS Single Regularization" must not be negative')
+  SinglePivEps = ListGetConstReal( Solver % Values, 'cuDSS Single Pivot Epsilon', Found )
+  IF ( .NOT. Found ) SinglePivEps = 1.0e-7_dp
+  IF ( SinglePivEps <= 0.0_dp ) &
+      CALL Fatal('CUDSS_SolveSystem','"cuDSS Single Pivot Epsilon" must be positive')
+  SingleMax = ListGetInteger( Solver % Values, 'cuDSS Single Max Iterations', Found )
+  IF ( .NOT. Found ) SingleMax = 50
+  IF ( SingleMax < 1 ) &
+      CALL Fatal('CUDSS_SolveSystem','"cuDSS Single Max Iterations" must be positive')
+  IsComplex = 0
+  IF ( A % Complex .OR. A % RealComplex ) IsComplex = 1
+  CALL cudss_precision( PrecMode, SingleRegul, SinglePivEps, SingleMax, Solver % SolverId, IsComplex )
 
   IF ( ParEnv % PEs > 1 ) THEN
 #ifdef HAVE_MPI
@@ -923,6 +1005,7 @@ CONTAINS
 
     DO i=1,A % NumberOfRows,2
       zb(i/2+1) = CMPLX( b(i), b(i+1), KIND=dp )
+      zx(i/2+1) = CMPLX( x(i), x(i+1), KIND=dp )     ! single-precision factors start from it
     END DO
 
     CALL cudss_zsolve( A % Cudss % Handle, n, zx, zb, SolveOk )
@@ -941,6 +1024,7 @@ CONTAINS
     CALL cudss_fsolve( A % Cudss % Handle, A % NumberOfRows, x, b, SolveOk )
     IF ( SolveOk == 0 ) CALL Fatal('CUDSS_SolveSystem','cuDSS solve failed.')
   END IF
+  CALL CUDSS_CheckAccuracy( Solver, SolveOk )
 
   FreeFactorize = ListGetLogical( Solver % Values, &
       'Linear System Free Factorization', Found )
@@ -955,6 +1039,43 @@ CONTAINS
 #endif
 !------------------------------------------------------------------------------
   END SUBROUTINE CUDSS_SolveSystem
+!------------------------------------------------------------------------------
+
+#ifdef HAVE_CUDSS
+!------------------------------------------------------------------------------
+!> Stop when the residual of a cuDSS solution stays large (status 2 of cudss_solve_refined).
+!> "Linear System Abort Not Converged = False" and "Global Abort Not Converged = False" turn
+!> this into a warning, as for the iterative solvers.
+!------------------------------------------------------------------------------
+  SUBROUTINE CUDSS_CheckAccuracy( Solver, Status )
+!------------------------------------------------------------------------------
+    TYPE(Solver_t) :: Solver
+    INTEGER :: Status
+    LOGICAL :: Abort, GlobalAbort, Fallback, Found
+    CHARACTER(*), PARAMETER :: Msg = 'NOT CONVERGED: the cuDSS solution is not accurate, see the '// &
+        'residuals in the "CUDSS: refinement" line. Try "Linear System Direct Method = MUMPS".'
+
+    IF ( Status /= 2 ) RETURN
+    ! As a preconditioner an approximate solution is enough
+    IF ( ListCheckPresent( Solver % Values, 'Direct Prec Alias' ) ) RETURN
+    IF ( ASSOCIATED( Solver % Variable ) ) Solver % Variable % LinConverged = 0
+    Abort = ListGetLogical( Solver % Values, 'Linear System Abort Not Converged', Found )
+    IF ( .NOT. Found ) Abort = .TRUE.
+    GlobalAbort = ListGetLogical( CurrentModel % Simulation, 'Global Abort Not Converged', Found )
+    IF ( .NOT. Found ) GlobalAbort = .TRUE.
+    ! A trial with a strategy left moves on to it
+    Fallback = ListGetLogical( Solver % Values, 'Linear System Trial Has Fallback', Found )
+    IF ( Fallback ) THEN
+      CALL Info( 'CUDSS_SolveSystem', Msg, Level=4 )
+    ELSE IF ( Abort .AND. GlobalAbort ) THEN
+      CALL Fatal( 'CUDSS_SolveSystem', Msg )
+    ELSE
+      CALL Warn( 'CUDSS_SolveSystem', Msg )
+    END IF
+!------------------------------------------------------------------------------
+  END SUBROUTINE CUDSS_CheckAccuracy
+!------------------------------------------------------------------------------
+#endif
 !------------------------------------------------------------------------------
 
 
@@ -1051,7 +1172,8 @@ CONTAINS
       ! indices. This is where the shared interface rows are summed into their
       ! owner -- the clean partition does not overlap, so cuDSS does not sum.
       CALL CUDSS_AssembleOwnedRowsR( A, Owner, nOwnLoc, gStartLoc, &
-              Rloc, Cloc, Vloc, nnzLoc )
+              Rloc, Cloc, Vloc, nnzLoc, &
+              ListGetLogical( Solver % Values, 'Mumps Drop Zeros', Found ) )
       CALL MPI_ALLREDUCE( nnzLoc, nnzGlob, 1, MPI_INTEGER, MPI_SUM, A % Comm, ierr )
 
       CALL cudss_dfactorize_par( A % Cudss % Handle, nGlob, nnzGlob, nOwnLoc, nnzLoc, &
@@ -1069,13 +1191,17 @@ CONTAINS
     bsum(1:n) = b(1:n)
     CALL ParallelSumVector( A, bsum )
     DO i=1,n
-      IF ( Owner(i)==1 ) bloc(A % Gorder(i)-gStartLoc) = bsum(i)
+      IF ( Owner(i)==1 ) THEN
+        bloc(A % Gorder(i)-gStartLoc) = bsum(i)
+        xloc(A % Gorder(i)-gStartLoc) = x(i)     ! single-precision factors start from it
+      END IF
     END DO
     DEALLOCATE( bsum )
 
     CALL cudss_fsolve( A % Cudss % Handle, nOwnLoc, xloc, bloc, SolveOk )
     IF ( SolveOk == 0 ) &
         CALL Fatal('CUDSS_SolveSystem','distributed cuDSS solve failed.')
+    CALL CUDSS_CheckAccuracy( Solver, SolveOk )
 
     ! Scatter the owned solution onto our rows, then let the shared rows pick up
     ! their owner's value (the non-owned rows are zero going into the sum, and
@@ -1216,7 +1342,8 @@ CONTAINS
       ! Assemble the owned scalar rows (real, summed), then pack the 2x2 blocks
       ! into a complex CSR of order nOwnC.
       CALL CUDSS_AssembleOwnedRowsR( A, Owner, nOwnLoc, gStartLoc, &
-              Rloc, Cloc, Vloc, nnzLoc )
+              Rloc, Cloc, Vloc, nnzLoc, &
+              ListGetLogical( Solver % Values, 'Mumps Drop Zeros', Found ) )
       CALL CUDSS_PackOwnedComplex( Rloc, Cloc, Vloc, nOwnC, &
               ZRloc, ZCloc, ZVloc, nnzLocC )
       DEALLOCATE( Rloc, Cloc, Vloc )
@@ -1240,6 +1367,7 @@ CONTAINS
       IF ( Owner(i)==1 ) THEN
         lc = (A % Gorder(i)+1)/2 - gStartC      ! local complex row
         zbloc(lc) = CMPLX( bsum(i), bsum(i+1), KIND=dp )
+        zxloc(lc) = CMPLX( x(i), x(i+1), KIND=dp )     ! single-precision factors start from it
       END IF
     END DO
     DEALLOCATE( bsum )
@@ -1247,6 +1375,7 @@ CONTAINS
     CALL cudss_zsolve( A % Cudss % Handle, nOwnC, zxloc, zbloc, SolveOk )
     IF ( SolveOk == 0 ) &
         CALL Fatal('CUDSS_SolveSystem','distributed complex cuDSS solve failed.')
+    CALL CUDSS_CheckAccuracy( Solver, SolveOk )
 
     ! Scatter the owned solution back into the real 2n vector (Re,Im per block),
     ! then let the shared rows pick up their owner's value.
@@ -1395,13 +1524,14 @@ CONTAINS
 !> a clean CSR (global 1-based column indices, owned rows in global order).
 !------------------------------------------------------------------------------
   SUBROUTINE CUDSS_AssembleOwnedRowsR( A, Owner, nOwnLoc, gStartLoc, &
-             Rloc, Cloc, Vloc, nnzLoc )
+             Rloc, Cloc, Vloc, nnzLoc, DropZeros )
 !------------------------------------------------------------------------------
 #  if defined(ELMER_HAVE_MPI_MODULE)
     USE mpi
 #  endif
     TYPE(Matrix_t) :: A
     INTEGER :: Owner(:), nOwnLoc, gStartLoc, nnzLoc
+    LOGICAL :: DropZeros
     INTEGER, ALLOCATABLE :: Rloc(:), Cloc(:)
     REAL(KIND=dp), ALLOCATABLE :: Vloc(:)
 #  if defined(ELMER_HAVE_MPIF_HEADER)
@@ -1415,9 +1545,28 @@ CONTAINS
     INTEGER, ALLOCATABLE :: cnt(:), stageRow(:), stageCol(:)
     REAL(KIND=dp), ALLOCATABLE :: stageVal(:)
     REAL(KIND=dp) :: v
+    LOGICAL, ALLOCATABLE :: Keep(:)
 !------------------------------------------------------------------------------
     n   = A % NumberOfRows
     PEs = ParEnv % PEs
+
+    ! 'Mumps Drop Zeros': exact zeros are not sent at all (complex entries as whole pairs).
+    ALLOCATE( Keep(A % Rows(n+1)-1) )
+    Keep = .TRUE.
+    IF ( DropZeros ) THEN
+      DO i=1,n
+        IF ( A % Complex ) THEN
+          DO j=A % Rows(i), A % Rows(i+1)-1, 2
+            IF ( A % Values(j) == 0.0_dp .AND. A % Values(j+1) == 0.0_dp .AND. &
+                (A % Cols(j)+1)/2 /= (i+1)/2 ) Keep(j:j+1) = .FALSE.
+          END DO
+        ELSE
+          DO j=A % Rows(i), A % Rows(i+1)-1
+            IF ( A % Values(j) == 0.0_dp .AND. A % Cols(j) /= i ) Keep(j) = .FALSE.
+          END DO
+        END IF
+      END DO
+    END IF
     me  = ParEnv % MyPE
 
     ALLOCATE( scnt(PEs), sdsp(PEs), rcnt(PEs), rdsp(PEs), pos(PEs) )
@@ -1431,7 +1580,7 @@ CONTAINS
         nb => A % ParallelInfo % NeighbourList(i) % Neighbours
         tgt = nb(1)
       END IF
-      scnt(tgt+1) = scnt(tgt+1) + ( A % Rows(i+1) - A % Rows(i) )
+      scnt(tgt+1) = scnt(tgt+1) + COUNT( Keep(A % Rows(i):A % Rows(i+1)-1) )
     END DO
 
     sdsp(1) = 0
@@ -1451,6 +1600,7 @@ CONTAINS
         tgt = nb(1)
       END IF
       DO j=A % Rows(i), A % Rows(i+1)-1
+        IF ( .NOT. Keep(j) ) CYCLE
         pos(tgt+1) = pos(tgt+1) + 1
         sGrow(pos(tgt+1)) = A % Gorder(i)
         sGcol(pos(tgt+1)) = A % Gorder(A % Cols(j))
@@ -1555,6 +1705,12 @@ CONTAINS
     INTEGER :: p, q, ckey
     REAL(KIND=dp) :: vkey
 !------------------------------------------------------------------------------
+    ! The rows of circuit equations couple to all dofs of a massive coil: heap sort those.
+    IF ( hi - lo > 64 ) THEN
+      CALL SortF( hi-lo+1, col(lo:hi), val(lo:hi) )
+      RETURN
+    END IF
+
     DO p=lo+1,hi
       ckey = col(p); vkey = val(p); q = p - 1
       DO WHILE ( q >= lo .AND. col(q) > ckey )
@@ -6586,6 +6742,11 @@ CONTAINS
       END IF
     END IF
 
+    ! We should be able to trust that a direct strategy will return a converged
+    ! linear system. (cuDSS checks its result and can take this back.)
+    IF( ASSOCIATED( Solver % Variable ) ) THEN
+      Solver % Variable % LinConverged = 1
+    END IF
     SELECT CASE(Method)
       CASE( 'banded', 'symmetric banded' )
         IF ( .NOT. A % Complex ) THEN
@@ -6642,12 +6803,6 @@ CONTAINS
       CASE DEFAULT
         CALL Fatal( 'DirectSolver', 'Unknown direct solver method.' )
     END SELECT
-
-    ! We should be able to trust that a direct strategy will return a converged
-    ! linear system.
-    IF( ASSOCIATED( Solver % Variable ) ) THEN
-      Solver % Variable % LinConverged = 1
-    END IF
 
 !------------------------------------------------------------------------------
   END SUBROUTINE DirectSolver
