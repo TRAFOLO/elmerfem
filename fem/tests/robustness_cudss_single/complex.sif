@@ -1,0 +1,31 @@
+! A complex A-V system, factorized in single precision and corrected in double. At a frequency so low that
+! single precision is enough: with strong eddy currents it is not (switch_complex.sif).
+Header
+  Mesh DB "." "wire"
+End
+
+Simulation
+  Max Output Level = 5
+
+  Coordinate System = "Cartesian"
+  Simulation Type = Steady
+  Output Intervals(1) = 1
+  Steady State Max Iterations = 1
+
+  Coordinate Scaling = 1.0e-3
+
+  $ w = 1.0
+  Angular Frequency = Real $w
+End
+
+include wire_model.sif
+Solver 1 :: cuDSS Precision = String "single"
+Solver 1 :: cuDSS Single Regularization = Real 1e-6
+Solver 1 :: cuDSS Single Pivot Epsilon = Real 1e-7
+Solver 1 :: cuDSS Single Max Iterations = Integer 50
+
+! The reference values at this frequency, from double-precision factors
+Solver 3 :: Reference Norm = 6.94745339E+04
+Solver 4 :: Reference Norm = 5.56053710E-05
+Solver 5 :: Reference Norm = 6.70820876E-05
+Solver 6 :: Reference Norm = 1.00334484

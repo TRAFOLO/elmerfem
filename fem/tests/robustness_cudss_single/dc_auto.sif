@@ -1,0 +1,20 @@
+! Direct current with the harmonic solver: complex storage, but no imaginary parts in the matrix
+Header
+  CHECK KEYWORDS Warn
+  Mesh DB "." "torus2"
+End
+
+Simulation
+  Coordinate System = Cartesian
+  Coordinate Mapping(3) = 1 2 3
+  Angular Frequency = 0
+  Simulation Type = Steady
+  Steady State Max Iterations = 1
+  Max Output Level = 5
+End
+
+include torus_dc_model.sif
+Solver 1 :: cuDSS Precision = String "auto"
+Solver 1 :: cuDSS Single Regularization = Real 1e-6
+Solver 1 :: cuDSS Single Pivot Epsilon = Real 1e-7
+Solver 1 :: cuDSS Single Max Iterations = Integer 50

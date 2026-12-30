@@ -1,0 +1,18 @@
+! real.sif with too few correction steps: continues in double
+Header
+  CHECK KEYWORDS Warn
+  Mesh DB "." "torus2"
+End
+
+Simulation
+  Coordinate System = Cartesian
+  Coordinate Mapping(3) = 1 2 3
+  Max Output Level = 5
+
+  Simulation Type = Steady
+  Steady State Max Iterations = 1
+End
+
+include torus_model.sif
+Solver 1 :: cuDSS Precision = String "single"
+Solver 1 :: cuDSS Single Max Iterations = Integer 1

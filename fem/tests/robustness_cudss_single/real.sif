@@ -1,0 +1,20 @@
+! A real A-V system, factorized in single precision and corrected in double
+Header
+  CHECK KEYWORDS Warn
+  Mesh DB "." "torus2"
+End
+
+Simulation
+  Coordinate System = Cartesian
+  Coordinate Mapping(3) = 1 2 3
+  Max Output Level = 5
+
+  Simulation Type = Steady
+  Steady State Max Iterations = 1
+End
+
+include torus_model.sif
+Solver 1 :: cuDSS Precision = String "single"
+Solver 1 :: cuDSS Single Regularization = Real 1e-6
+Solver 1 :: cuDSS Single Pivot Epsilon = Real 1e-7
+Solver 1 :: cuDSS Single Max Iterations = Integer 50

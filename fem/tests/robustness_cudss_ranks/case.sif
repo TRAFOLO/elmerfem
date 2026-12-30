@@ -1,0 +1,24 @@
+! The matrix and the solution are made in RankChange.F90, the mesh is only needed to start.
+Header
+  Mesh DB "." "square"
+End
+
+Simulation
+  Max Output Level = 5
+  Coordinate System = Cartesian
+  Simulation Type = Steady State
+  Steady State Max Iterations = 1
+End
+
+Body 1
+  Equation = 1
+End
+
+Equation 1
+  Active Solvers(1) = 1
+End
+
+Solver 1
+  Equation = "Rank change"
+  Procedure = "RankChange" "RankChange"
+End

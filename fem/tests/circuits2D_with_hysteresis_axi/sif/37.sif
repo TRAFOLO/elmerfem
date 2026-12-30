@@ -55,7 +55,8 @@ Solver 3  !---- MagnetoDynamics2D, MagnetoDynamics2D
    Linear System Iterative Method = BicgstabL
    Linear System preconditioning = Circuit
    Linear System ILU Order = Integer 0
-   Linear System Convergence Tolerance = 1.e-9
+   ! The Solver 2 norm (circuit variables) needs tight tolerances: with 1e-9 here and 1e-6 below it is off by up to 0.2 %
+   Linear System Convergence Tolerance = 1.e-12
    Linear System Max Iterations = 5000
    Linear System Residual Output = 1000
    Linear System ILUT Tolerance=1e-8
@@ -63,7 +64,7 @@ Solver 3  !---- MagnetoDynamics2D, MagnetoDynamics2D
    Steady State Convergence Tolerance = 1e-08
 
    nonlinear system max iterations = 50
-   nonlinear system convergence tolerance = 1e-6
+   nonlinear system convergence tolerance = 1e-9
    nonlinear system convergence measure = solution
 End
 Solver 4
