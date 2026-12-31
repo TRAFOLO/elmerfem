@@ -1,0 +1,53 @@
+! A matrix that is declared as positive definite. "Linear System Symmetric" keeps it symmetric when the boundary
+! conditions are set, so cuDSS can use one triangle.
+
+Header
+  CHECK KEYWORDS Warn
+  Mesh DB "." "square"
+End
+
+Simulation
+  Max Output Level = 7
+  Coordinate System = Cartesian
+  Simulation Type = Steady State
+  Steady State Max Iterations = 1
+End
+
+Body 1
+  Equation = 1
+  Material = 1
+  Body Force = 1
+End
+
+Equation 1
+  Active Solvers(1) = 1
+End
+
+Material 1
+  Heat Conductivity = Real 1.0
+  Density = Real 1.0
+  Heat Capacity = Real 1.0
+End
+
+Body Force 1
+  Heat Source = Real 1.0
+End
+
+Solver 1
+  Equation = "Heat"
+  Procedure = "HeatSolve" "HeatSolver"
+  Variable = Temperature
+  Nonlinear System Max Iterations = 1
+  Linear System Solver = Direct
+  Linear System Direct Method = cudss
+  Linear System Symmetric = Logical True
+  Linear System Matrix Type = String "positive definite"
+End
+
+Boundary Condition 1
+  Target Boundaries(1) = 1
+  Temperature = Real 0.0
+End
+
+Solver 1 :: Reference Norm = 0.36387580
+Solver 1 :: Reference Norm Tolerance = 1e-6

@@ -909,6 +909,16 @@ CONTAINS
       END IF
     END IF
 
+    ! Only one triangle is used then. The boundary conditions make the matrix unsymmetric unless
+    ! "Linear System Symmetric" is on, and so does row equilibration.
+    IF ( mtype == 2 .AND. .NOT. A % Complex ) THEN
+      IF ( .NOT. CUDSS_IsSymmetric( A ) ) THEN
+        CALL Warn('CUDSS_SolveSystem', 'The matrix is declared as positive definite, but it is not '// &
+            'symmetric: treating it as general. "Linear System Symmetric = True" may help.')
+        mtype = 0
+      END IF
+    END IF
+
     ! Complex systems always use the general matrix type (same as MUMPS).
     ! Factorization for Hermitian matrices could be implemented. Complex
     ! symmetric systems would be more complicated. Check cuDSS data types.
@@ -1043,6 +1053,35 @@ CONTAINS
 
 #ifdef HAVE_CUDSS
 !------------------------------------------------------------------------------
+!> Is a real matrix symmetric, up to rounding? An entry without a counterpart counts as one with zero.
+!------------------------------------------------------------------------------
+  FUNCTION CUDSS_IsSymmetric( A ) RESULT ( Symmetric )
+!------------------------------------------------------------------------------
+    TYPE(Matrix_t) :: A
+    LOGICAL :: Symmetric
+    INTEGER :: i, j, k, p
+    REAL(KIND=dp) :: v
+!------------------------------------------------------------------------------
+    Symmetric = .FALSE.
+    IF ( ANY( A % Diag(1:A % NumberOfRows) == 0 ) ) RETURN    ! no entry on the diagonal
+    DO i=1,A % NumberOfRows
+      DO j=A % Rows(i), A % Rows(i+1)-1
+        k = A % Cols(j)
+        IF ( k == i ) CYCLE
+        p = CRS_Search( A % Rows(k+1)-A % Rows(k), A % Cols(A % Rows(k):A % Rows(k+1)-1), i )
+        v = 0.0_dp
+        IF ( p > 0 ) v = A % Values(A % Rows(k)+p-1)
+        IF ( ABS(A % Values(j)-v) > 1.0e-12_dp * SQRT(ABS(A % Values(A % Diag(i)))) * &
+            SQRT(ABS(A % Values(A % Diag(k)))) ) RETURN
+      END DO
+    END DO
+    Symmetric = .TRUE.
+!------------------------------------------------------------------------------
+  END FUNCTION CUDSS_IsSymmetric
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
 !> Stop when the residual of a cuDSS solution stays large (status 2 of cudss_solve_refined).
 !> "Linear System Abort Not Converged = False" and "Global Abort Not Converged = False" turn
 !> this into a warning, as for the iterative solvers.
@@ -1053,7 +1092,8 @@ CONTAINS
     INTEGER :: Status
     LOGICAL :: Abort, GlobalAbort, Fallback, Found
     CHARACTER(*), PARAMETER :: Msg = 'NOT CONVERGED: the cuDSS solution is not accurate, see the '// &
-        'residuals in the "CUDSS: refinement" line. Try "Linear System Direct Method = MUMPS".'
+        'residuals in the "CUDSS: refinement" line. Check the boundary conditions, or try '// &
+        '"Linear System Direct Method = MUMPS".'
 
     IF ( Status /= 2 ) RETURN
     ! As a preconditioner an approximate solution is enough
@@ -1122,6 +1162,12 @@ CONTAINS
         INTEGER :: n, status
         INTEGER(KIND=AddrInt) :: cudss
       END SUBROUTINE cudss_fsolve
+
+      SUBROUTINE cudss_set_comm(cudss, fcomm) BIND(c,NAME="cudss_set_comm")
+        USE Types
+        INTEGER(KIND=AddrInt) :: cudss
+        INTEGER :: fcomm
+      END SUBROUTINE cudss_set_comm
     END INTERFACE
 
     LOGICAL :: Factorize, Found
@@ -1198,6 +1244,7 @@ CONTAINS
     END DO
     DEALLOCATE( bsum )
 
+    CALL cudss_set_comm( A % Cudss % Handle, A % Comm )
     CALL cudss_fsolve( A % Cudss % Handle, nOwnLoc, xloc, bloc, SolveOk )
     IF ( SolveOk == 0 ) &
         CALL Fatal('CUDSS_SolveSystem','distributed cuDSS solve failed.')
@@ -1272,6 +1319,12 @@ CONTAINS
         INTEGER :: n, status
         INTEGER(KIND=AddrInt) :: cudss
       END SUBROUTINE cudss_zsolve
+
+      SUBROUTINE cudss_set_comm(cudss, fcomm) BIND(c,NAME="cudss_set_comm")
+        USE Types
+        INTEGER(KIND=AddrInt) :: cudss
+        INTEGER :: fcomm
+      END SUBROUTINE cudss_set_comm
     END INTERFACE
 
     LOGICAL :: Factorize, Found
@@ -1372,6 +1425,7 @@ CONTAINS
     END DO
     DEALLOCATE( bsum )
 
+    CALL cudss_set_comm( A % Cudss % Handle, A % Comm )
     CALL cudss_zsolve( A % Cudss % Handle, nOwnC, zxloc, zbloc, SolveOk )
     IF ( SolveOk == 0 ) &
         CALL Fatal('CUDSS_SolveSystem','distributed complex cuDSS solve failed.')
@@ -1539,7 +1593,7 @@ CONTAINS
 #  endif
     INTEGER, POINTER :: nb(:)
     INTEGER :: PEs, me, n, i, j, k, tgt, ierr, nsend, nrecv, lr, p, q, lo, hi, col, ndist
-    INTEGER, ALLOCATABLE :: scnt(:), sdsp(:), rcnt(:), rdsp(:), pos(:)
+    INTEGER, ALLOCATABLE :: scnt(:), sdsp(:), rcnt(:), rdsp(:), pos(:), WorldRank(:), CommRank(:)
     INTEGER, ALLOCATABLE :: sGrow(:), sGcol(:), rGrow(:), rGcol(:)
     REAL(KIND=dp), ALLOCATABLE :: sVal(:), rVal(:)
     INTEGER, ALLOCATABLE :: cnt(:), stageRow(:), stageCol(:)
@@ -1548,7 +1602,17 @@ CONTAINS
     LOGICAL, ALLOCATABLE :: Keep(:)
 !------------------------------------------------------------------------------
     n   = A % NumberOfRows
-    PEs = ParEnv % PEs
+
+    ! A solver that is not active on all processes has a communicator of its own. The
+    ! neighbour lists hold ranks of ELMER_COMM_WORLD, the calls below need those of A % Comm.
+    CALL MPI_COMM_SIZE( A % Comm, PEs, ierr )
+    CALL MPI_COMM_RANK( A % Comm, me, ierr )
+    ALLOCATE( WorldRank(0:PEs-1), CommRank(0:ParEnv % PEs-1) )
+    CALL MPI_ALLGATHER( ParEnv % MyPE, 1, MPI_INTEGER, WorldRank, 1, MPI_INTEGER, A % Comm, ierr )
+    CommRank = -1
+    DO i=0,PEs-1
+      CommRank(WorldRank(i)) = i
+    END DO
 
     ! 'Mumps Drop Zeros': exact zeros are not sent at all (complex entries as whole pairs).
     ALLOCATE( Keep(A % Rows(n+1)-1) )
@@ -1567,8 +1631,6 @@ CONTAINS
         END IF
       END DO
     END IF
-    me  = ParEnv % MyPE
-
     ALLOCATE( scnt(PEs), sdsp(PEs), rcnt(PEs), rdsp(PEs), pos(PEs) )
 
     ! Count entries bound for each row's owner (owned rows -> self).
@@ -1578,7 +1640,9 @@ CONTAINS
         tgt = me
       ELSE
         nb => A % ParallelInfo % NeighbourList(i) % Neighbours
-        tgt = nb(1)
+        tgt = CommRank(nb(1))
+        IF ( tgt < 0 ) CALL Fatal('CUDSS_AssembleOwnedRowsR', &
+            'The owner of a shared row does not take part in the solution.')
       END IF
       scnt(tgt+1) = scnt(tgt+1) + COUNT( Keep(A % Rows(i):A % Rows(i+1)-1) )
     END DO
@@ -1597,7 +1661,7 @@ CONTAINS
         tgt = me
       ELSE
         nb => A % ParallelInfo % NeighbourList(i) % Neighbours
-        tgt = nb(1)
+        tgt = CommRank(nb(1))
       END IF
       DO j=A % Rows(i), A % Rows(i+1)-1
         IF ( .NOT. Keep(j) ) CYCLE

@@ -799,6 +799,9 @@ static void cudss_axmy(size_t n, int w, const double *t, const double *u, double
 #define CUDSS_KRYLOV_SINGLE 20
 #define CUDSS_ACCEPT 1.0e-9      /* a larger scaled residual counts as a wrong solution */
 #define CUDSS_GOOD   1.0e-12     /* below this another cycle is not worth it */
+#define CUDSS_ILL    1.0e-4      /* limit instead of CUDSS_ACCEPT for an ill-conditioned but well solved system. Rounding
+                                  * alone gives 1e-6 for a chain of 3e5 equal springs, and grows with the length squared.
+                                  * A singular system without a solution has a residual near 1 */
 #define CUDSS_OPEN   2.0e-11     /* a correction d with |D A d| below this times |d/D| is null space. Measured on A-V
                                   * systems: at least 1.7e-10 for the weakest real modes, at most 2e-12 for null space */
 
@@ -946,7 +949,8 @@ static int cudss_solve_refined(ElmerCUDSS *ctx, int n, double *x, const double *
     e1 = e2;
     if (j) break;
   }
-  ok = e1.scaled <= CUDSS_ACCEPT || e1.omega <= CUDSS_GOOD ? 1 : 2;   /* omega: an ill-conditioned but well solved system */
+  /* omega alone is not enough: it is small for any solution that is large enough, also when a singular system has none */
+  ok = e1.scaled <= CUDSS_ACCEPT || (e1.omega <= CUDSS_GOOD && e1.scaled <= CUDSS_ILL) ? 1 : 2;
   printf("CUDSS: refinement steps %d, backward error %.2e -> %.2e, |r|/|b| %.2e -> %.2e, scaled %.2e -> %.2e, solve time %.3f s\n",
          cudss_refine_max > 0 ? cudss_nsolve : 0, e0.omega, e1.omega, e0.rel, e1.rel, e0.scaled, e1.scaled, cudss_now() - t0);
   fflush(stdout);
@@ -1148,6 +1152,17 @@ void FC_FUNC_(cudss_zsolve,CUDSS_ZSOLVE)(ElmerCUDSS **handle, int *n, double *x,
                                          double *b, int *status)
 {
   *status = cudss_solve_impl(*handle, *n, x, b);
+}
+
+/* A solver that is not active on all processes gets a new communicator each time it is activated, and the old one is
+ * freed. Factors that were kept have to use the new one. */
+void FC_FUNC_(cudss_set_comm,CUDSS_SET_COMM)(ElmerCUDSS **handle, int *fcomm)
+{
+#ifdef HAVE_MPI
+  if (*handle && (*handle)->gathered) (*handle)->comm = MPI_Comm_f2c(*fcomm);
+#else
+  (void)handle; (void)fcomm;
+#endif
 }
 
 void FC_FUNC_(cudss_ffree,CUDSS_FFREE)(ElmerCUDSS **handle)
@@ -1353,7 +1368,8 @@ static int cudss_dfactorize_gathered(ElmerCUDSS **ctxp, int nglob, int nloc, int
     cnt = (int *)malloc(size * sizeof(int)); dsp = (int *)malloc(size * sizeof(int)); fr = (int *)malloc(size * sizeof(int));
     zc = (int *)malloc(size * sizeof(int)); zd = (int *)malloc(size * sizeof(int));
     vc = (int *)malloc(size * sizeof(int)); vd = (int *)malloc(size * sizeof(int));
-  }
+  } else if (cudss_cached)
+    cudss_release_factors(cudss_cached);         /* this rank was the first one of another solver: free the GPU for rank 0 */
   MPI_Gather(&nloc, 1, MPI_INT, cnt, 1, MPI_INT, 0, comm);
   MPI_Gather(&nnzloc, 1, MPI_INT, zc, 1, MPI_INT, 0, comm);
   MPI_Gather(&first_row, 1, MPI_INT, fr, 1, MPI_INT, 0, comm);
