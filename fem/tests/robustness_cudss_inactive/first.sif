@@ -1,0 +1,64 @@
+! A solver that is not active on all processes: each of the three processes has one body, and the first body has no
+! equation. The factors of the first time step are kept. The norm is checked in runtest.cmake, because only the first
+! process compares it with a reference.
+
+Header
+  CHECK KEYWORDS Warn
+  Mesh DB "." "strip"
+End
+
+Simulation
+  Max Output Level = 7
+  Coordinate System = Cartesian
+  Simulation Type = Transient
+  Timestepping Method = Implicit Euler
+  Timestep Sizes(1) = 0.05
+  Timestep Intervals(1) = 4
+End
+
+Body 1
+  Material = 1
+End
+
+Body 2
+  Equation = 1
+  Material = 1
+  Body Force = 1
+End
+
+Body 3
+  Equation = 1
+  Material = 1
+  Body Force = 1
+End
+
+Equation 1
+  Active Solvers(1) = 1
+End
+
+Material 1
+  Heat Conductivity = Real 1.0
+  Density = Real 1.0
+  Heat Capacity = Real 1.0
+End
+
+Body Force 1
+  Heat Source = Variable Coordinate 1, Time
+    Real MATC "1+tx(0)*tx(0)*(1+tx(1))"
+End
+
+Solver 1
+  Equation = "Heat"
+  Procedure = "HeatSolve" "HeatSolver"
+  Variable = Temperature
+  Nonlinear System Max Iterations = 1
+  Linear System Solver = Direct
+  Linear System Direct Method = cudss
+  Linear System Refactorize = Logical False
+  Linear System Free Factorization = Logical False
+End
+
+Boundary Condition 1
+  Target Boundaries(3) = 1 2 3
+  Temperature = Real 0.0
+End
