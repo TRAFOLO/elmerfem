@@ -1,0 +1,81 @@
+! mumps_refinement_first_correction: a diagonal shift that is not small against
+! the smallest eigenvalue. A bar with a heat source and a nearly equal sink loses
+! the difference through a very small heat transfer coefficient at its left end
+! (one row of elements, whose height makes the equations those of a 1D bar).
+!
+! The shifted factorization alone gives 29 % of the temperature level, and the
+! numbers are chosen so that the right part of the bar (exactly 0.300010) is
+! almost zero in that first solution. The first correction then raises the
+! residual of these rows far more than tenfold, and every later one takes only 29 %
+! of the error away. The refinement must neither take the first correction back nor
+! stop early: both gave a wrong temperature without a warning. The norm is that of
+! the solution without the shift; ten corrections would leave 2 % of its error.
+
+Check Keywords "Warn"
+
+Header
+  Mesh DB "." "bar"
+End
+
+Simulation
+  Max Output Level = 5
+  Coordinate System = "Cartesian 2D"
+  Simulation Type = Steady
+  Steady State Max Iterations = 1
+End
+
+Body 1
+  Target Bodies(2) = 1 4
+  Equation = 1
+  Material = 1
+End
+
+Body 2
+  Target Bodies(1) = 2
+  Equation = 1
+  Material = 1
+  Body Force = 1
+End
+
+Body 3
+  Target Bodies(1) = 3
+  Equation = 1
+  Material = 1
+  Body Force = 2
+End
+
+Material 1
+  Density = 1.0
+  Heat Conductivity = 1.0
+End
+
+Body Force 1
+  Heat Source = Real 1.0
+End
+
+Body Force 2
+  Heat Source = Real -0.999989
+End
+
+Equation 1
+  Active Solvers(1) = 1
+End
+
+Solver 1
+  Equation = "Heat"
+  Procedure = "HeatSolve" "HeatSolver"
+  Variable = "Temperature"
+  Nonlinear System Max Iterations = 1
+  Linear System Solver = Direct
+  Linear System Direct Method = MUMPS
+  Mumps Diagonal Regularization = Real 1.0e-8
+End
+
+Boundary Condition 1
+  Target Boundaries(1) = 1
+  Heat Transfer Coefficient = Real 1.0e-5
+  External Temperature = Real 0.0
+End
+
+Solver 1 :: Reference Norm = Real 0.44030031
+Solver 1 :: Reference Norm Tolerance = Real 5.0e-3

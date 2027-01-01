@@ -1,0 +1,19 @@
+#####  ElmerGrid input file for structured grid generation  ######
+Version = 210903
+Coordinate System = Cartesian 2D
+Subcell Divisions in 2D = 4 1
+Subcell Limits 1 = 0 1 1.5 2 3
+Subcell Limits 2 = 0 0.0707106781
+Material Structure in 2D
+  1 2 3 4
+End
+Materials Interval = 1 4
+Boundary Definitions
+# type     out      int
+  1        -4        1        1
+End
+Element Degree = 1
+Element Innernodes = False
+Triangles = False
+Element Divisions 1 = 20 10 10 20
+Element Divisions 2 = 1

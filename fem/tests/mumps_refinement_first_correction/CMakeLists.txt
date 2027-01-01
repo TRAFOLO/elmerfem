@@ -1,0 +1,10 @@
+IF(HAVE_MUMPS)
+  INCLUDE(test_macros)
+  INCLUDE_DIRECTORIES(${CMAKE_BINARY_DIR}/fem/src)
+
+  CONFIGURE_FILE(case.sif case.sif COPYONLY)
+  CONFIGURE_FILE(slow.sif slow.sif COPYONLY)
+  file(COPY ELMERSOLVER_STARTINFO bar.grd DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/")
+
+  ADD_ELMER_TEST(mumps_refinement_first_correction NPROCS 1 2 LABELS mumps)
+ENDIF()
