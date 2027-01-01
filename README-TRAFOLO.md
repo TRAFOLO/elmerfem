@@ -464,12 +464,22 @@ TRAFOLO-authored additions/fixes on the `trafolo` branch (all GPL-2.0+, in
   `Mumps Diagonal Regularization = alpha` adds alpha*|a_ii| to the diagonal of the matrix
   MUMPS factorizes (real and complex, distributed: each rank shifts its partial entry), and
   `Mumps Iterative Refinement` (on with a shift) refines against the unshifted matrix, x <- x +
-  F^-1 (b - A x): at least two corrections, then on while the componentwise backward error,
-  measured with the row scales of the first solution, halves (at most `Mumps Refinement Max
-  Iterations`, 10). It must end below `Mumps Refinement Tolerance` (1e-11; in the comparison
-  tests below it ends between 2e-16 and 2e-14): a correction that raises the error tenfold, or
-  a later one that raises it above the tolerance, is taken back, and a stop above the tolerance
-  warns. An inconsistent system (e.g. a coil current that is not divergence free) cannot be
+  F^-1 (b - A x): at least two corrections, then on while each lowers the componentwise
+  backward error by more than 1 %, or halves it at the rounding level below 1e-14 (at most
+  `Mumps Refinement Max Iterations`, 20). The error is measured with the larger row scales of
+  the first and the once corrected solution: the first one can be far off, by 16 % in the
+  winding voltages of a transient planar transformer whose weakest mode has an eigenvalue of
+  about five times the shift, and rows that are nearly zero only there made the correction that
+  repairs it look like a divergence. It must end below
+  `Mumps Refinement Tolerance` (1e-11, or 10 alpha when that is larger): a correction that
+  raises the error tenfold, or a later one that raises it above the tolerance, is taken back,
+  and a stop above the tolerance warns. So does, above the rounding level, a first correction
+  that is taken back and an iteration limit that comes, after at least two corrections, before
+  the error has fallen to a tenth of that after the first one: a small residual does not show
+  the shift error that is left. A mode whose residual a correction lowers by less than 1 %
+  counts as null space and gives no warning: a real eigenvalue below 1 % of the shift, an
+  imaginary one (harmonic) below 14 %. Test: `mumps_refinement_first_correction`. An
+  inconsistent system (e.g. a coil current that is not divergence free) cannot be
   refined below the level of its inconsistency. A row with next to no activity, below 1e-12 of
   the largest one of its block, is measured against that largest activity (a block-relative
   fallback after the normwise part of Arioli, Demmel and Duff's sparse backward error): its

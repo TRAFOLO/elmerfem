@@ -61,6 +61,9 @@ MODULE DirectSolve
    INTEGER, PARAMETER :: MumpsWorkspaceRetries = 5
    INTEGER, PARAMETER :: MumpsWorkspaceMin = 20
 
+   ! Below this componentwise backward error the MUMPS refinement sees rounding.
+   REAL(KIND=dp), PARAMETER :: MumpsRoundingLevel = 1.0e-14_dp
+
 CONTAINS
 
 !------------------------------------------------------------------------------
@@ -4074,15 +4077,15 @@ CONTAINS
     INCLUDE 'mpif.h'
 #  endif
     INTEGER :: i, n, nrows, it, maxit, ierr
-    REAL(KIND=dp) :: tol, omega, omega0, omegaprev
-    REAL(KIND=dp), ALLOCATABLE :: r(:), dbuf(:), xsave(:), Activity(:), Scale(:)
+    REAL(KIND=dp) :: tol, omega, omega0, omega1, omegaprev
+    REAL(KIND=dp), ALLOCATABLE :: r(:), dbuf(:), xsave(:), Activity(:), Scale(:), rfirst(:)
     INTEGER, ALLOCATABLE :: Block(:), GBlock(:), ibuf(:)
     LOGICAL, ALLOCATABLE :: Offer(:)
     CHARACTER(LEN=20) :: Reason
     LOGICAL :: stat, Revert
 
     maxit = ListGetInteger( Solver % Values, 'Mumps Refinement Max Iterations', stat )
-    IF ( .NOT. stat ) maxit = 10
+    IF ( .NOT. stat ) maxit = 20
     tol = MumpsRefinementTolerance( Solver )
 
     n = A % MumpsID % n
@@ -4099,8 +4102,10 @@ CONTAINS
 
     CALL MumpsResidual( A, x, b, A % MumpsID % Comm, r, Activity )
     IF ( MumpsRowScale( Activity, GBlock, Scale ) ) THEN
-      omega = MumpsBackwardError( ABS(r), Scale )
+      rfirst = ABS(r)
+      omega = MumpsBackwardError( rfirst, Scale )
       omega0 = omega
+      omega1 = omega
       it = 0
       Reason = 'iteration limit'
       DO WHILE( it < maxit )
@@ -4138,7 +4143,12 @@ CONTAINS
         END DO
         omegaprev = omega
         CALL MumpsResidual( A, x, b, A % MumpsID % Comm, r, Activity )
+        IF ( it == 0 ) THEN
+          CALL MumpsGrowRowScale( Activity, GBlock, Scale )
+          omegaprev = MumpsBackwardError( rfirst, Scale )
+        END IF
         omega = MumpsBackwardError( ABS(r), Scale )
+        IF ( it == 0 ) omega1 = omega
         IF ( MumpsRefinementStop( it, omega, omegaprev, tol, Reason, Revert ) ) THEN
           IF ( Revert ) THEN
             x(1:nrows) = xsave
@@ -4147,7 +4157,7 @@ CONTAINS
           EXIT
         END IF
       END DO
-      CALL MumpsRefinementReport( 'MumpsRefineSolution', it, omega0, omega, tol, Reason )
+      CALL MumpsRefinementReport( 'MumpsRefineSolution', it, omega0, omega1, omega, tol, Reason )
     ELSE
       CALL Warn( 'MumpsRefineSolution', 'MUMPS solution not finite: no iterative refinement' )
     END IF
@@ -4235,8 +4245,8 @@ CONTAINS
 
 
 !------------------------------------------------------------------------------
-!> The fixed scale of every global row for the refinement: its activity
-!> |A||x| + |b| at the first solution. A row whose activity is below 1e-12 of
+!> The scale of every global row for the refinement: its activity
+!> |A||x| + |b| at a solution. A row whose activity is below 1e-12 of
 !> the largest one of its block (MumpsRowBlocks) is measured against that
 !> largest activity instead (a block-relative fallback after the normwise part
 !> of Arioli, Demmel and Duff's sparse backward error): there the residual can
@@ -4275,11 +4285,35 @@ CONTAINS
 
 
 !------------------------------------------------------------------------------
+!> Raises the row scales to those of the once corrected solution. The first
+!> solution can be far off where the diagonal shift is not small against the
+!> smallest eigenvalues, and a row that is nearly zero only there would make the
+!> correction that repairs it look like a divergence. The error of the first
+!> solution is then measured again, so that the two are compared on one measure.
+!> The scales stay fixed from then on: the residual of a mode that the shift
+!> distorts falls by the same factor in every correction, that of a null-space
+!> mode stays constant.
+!------------------------------------------------------------------------------
+  SUBROUTINE MumpsGrowRowScale( Activity, GBlock, Scale )
+!------------------------------------------------------------------------------
+    REAL(KIND=dp) :: Activity(:), Scale(:)
+    INTEGER :: GBlock(:)
+!------------------------------------------------------------------------------
+    REAL(KIND=dp), ALLOCATABLE :: Latest(:)
+
+    ALLOCATE( Latest(SIZE(Scale)) )
+    IF ( MumpsRowScale( Activity, GBlock, Latest ) ) Scale = MAX( Scale, Latest )
+    DEALLOCATE( Latest )
+!------------------------------------------------------------------------------
+  END SUBROUTINE MumpsGrowRowScale
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
 !> The componentwise backward error max_i |r_i| / Scale_i of a residual with
-!> fixed row scales (MumpsRowScale). The residual is blind to the null space of
-!> a singular system, and the fixed scales let every iterate be compared on one
-!> measure. HUGE when a residual entry is not finite or a nonzero residual
-!> meets a zero scale.
+!> the row scales of MumpsRowScale. The residual is blind to the null space of
+!> a singular system. HUGE when a residual entry is not finite or a nonzero
+!> residual meets a zero scale.
 !------------------------------------------------------------------------------
   FUNCTION MumpsBackwardError( rabs, Scale ) RESULT( omega )
 !------------------------------------------------------------------------------
@@ -4313,8 +4347,11 @@ CONTAINS
 !> (Revert, "diverging"), and so is a later one that raises it above tol: the
 !> first may raise it, as it removes the shift error that the residual of the
 !> first solution does not show. At least two corrections, then on while each
-!> halves the error; a stop above tol is "stagnated". Below tol a rise is a
-!> rounding fluctuation.
+!> lowers the error by more than 1 %: a slow decrease is a shift error that is
+!> still being removed, also below tol. Below MumpsRoundingLevel only while each
+!> halves it: further corrections just move the null-space part, and a number of
+!> them that rounding decides keeps a nonlinear iteration from settling. A stop
+!> above tol is "stagnated". Below tol a rise is a rounding fluctuation.
 !------------------------------------------------------------------------------
   FUNCTION MumpsRefinementStop( it, omega, omegaprev, tol, Reason, Revert ) RESULT( Stop )
 !------------------------------------------------------------------------------
@@ -4323,6 +4360,8 @@ CONTAINS
     CHARACTER(LEN=*) :: Reason
     LOGICAL :: Revert, Stop
 !------------------------------------------------------------------------------
+    REAL(KIND=dp) :: Decrease
+
     Stop = .TRUE.
     Revert = .NOT. ( omega <= 10.0_dp * omegaprev .AND. omega < HUGE(omega) )
     IF ( .NOT. Revert .AND. it >= 1 ) Revert = omega > omegaprev .AND. omega > tol
@@ -4331,7 +4370,9 @@ CONTAINS
       RETURN
     END IF
     it = it + 1
-    Stop = it >= 2 .AND. .NOT. omega < 0.5_dp * omegaprev
+    Decrease = 0.99_dp
+    IF ( omega < MumpsRoundingLevel ) Decrease = 0.5_dp
+    Stop = it >= 2 .AND. .NOT. omega < Decrease * omegaprev
     IF ( Stop ) THEN
       Reason = 'converged'
       IF ( omega > tol ) Reason = 'stagnated'
@@ -4368,15 +4409,23 @@ CONTAINS
 !> Reports the iterative refinement of a MUMPS solution and warns when it did
 !> not reach 'Mumps Refinement Tolerance'. A kept solution within the tolerance
 !> has converged, also when the refinement stopped at the iteration limit or
-!> took back a diverging correction (DEV-1678).
+!> took back a diverging correction (DEV-1678). Not when shift error is left,
+!> which a small residual does not show: the first correction was taken back, or
+!> the iteration limit came, after at least two corrections, before the error fell
+!> to a tenth of that after the first one (omega1).
 !------------------------------------------------------------------------------
-  SUBROUTINE MumpsRefinementReport( Caller, it, omega0, omega, tol, Reason )
+  SUBROUTINE MumpsRefinementReport( Caller, it, omega0, omega1, omega, tol, Reason )
 !------------------------------------------------------------------------------
     CHARACTER(LEN=*) :: Caller, Reason
     INTEGER :: it
-    REAL(KIND=dp) :: omega0, omega, tol
+    REAL(KIND=dp) :: omega0, omega1, omega, tol
 !------------------------------------------------------------------------------
-    IF ( omega <= tol ) Reason = 'converged'
+    LOGICAL :: ShiftErrorLeft
+
+    ShiftErrorLeft = ( it == 0 .AND. Reason == 'diverging' ) .OR. &
+        ( it >= 2 .AND. Reason == 'iteration limit' .AND. omega > 0.1_dp * omega1 )
+    ShiftErrorLeft = ShiftErrorLeft .AND. omega > MumpsRoundingLevel
+    IF ( omega <= tol .AND. .NOT. ShiftErrorLeft ) Reason = 'converged'
     WRITE(Message, '(A,I0,A,ES10.3,A,ES10.3,3A)') 'MUMPS iterative refinement: ', it, &
         ' corrections, componentwise backward error ', omega0, ' -> ', omega, ' (', TRIM(Reason), ')'
     CALL Info(Caller, Message, Level=5)
@@ -4842,8 +4891,9 @@ CONTAINS
 !> matrix: x <- x + F^-1 (b - A x), F the factorization in A % ZMumpsID (with
 !> 'Mumps Diagonal Regularization' that of A plus a diagonal shift). Every
 !> iterate is measured by its componentwise backward error with the row scales
-!> of the first solution (MumpsRowScale, MumpsBackwardError); MumpsRefinementStop
-!> decides, at most 'Mumps Refinement Max Iterations' (default 10) corrections;
+!> of the first two solutions (MumpsRowScale, MumpsGrowRowScale,
+!> MumpsBackwardError); MumpsRefinementStop decides, at most 'Mumps Refinement
+!> Max Iterations' (default 20) corrections;
 !> MumpsRefinementReport warns when the error stays above 'Mumps Refinement
 !> Tolerance' (MumpsRefinementTolerance: default 1e-11, well above the rounding
 !> level that a consistent system reaches, an inconsistent one levels off at its
@@ -4868,8 +4918,8 @@ CONTAINS
     INCLUDE 'mpif.h'
 #  endif
     INTEGER :: i, ip, n, nrows, it, maxit, ierr
-    REAL(KIND=dp) :: tol, omega, omega0, omegaprev
-    REAL(KIND=dp), ALLOCATABLE :: xsave(:), Activity(:), Scale(:)
+    REAL(KIND=dp) :: tol, omega, omega0, omega1, omegaprev
+    REAL(KIND=dp), ALLOCATABLE :: xsave(:), Activity(:), Scale(:), rfirst(:)
     INTEGER, ALLOCATABLE :: Block(:), GBlock(:), ibuf(:)
     COMPLEX(KIND=dp), ALLOCATABLE :: r(:), dbuf(:)
     LOGICAL, ALLOCATABLE :: Offer(:)
@@ -4877,7 +4927,7 @@ CONTAINS
     LOGICAL :: stat, Revert
 
     maxit = ListGetInteger( Solver % Values, 'Mumps Refinement Max Iterations', stat )
-    IF ( .NOT. stat ) maxit = 10
+    IF ( .NOT. stat ) maxit = 20
     tol = MumpsRefinementTolerance( Solver )
 
     n = A % ZMumpsID % n
@@ -4894,8 +4944,10 @@ CONTAINS
 
     CALL ZMumpsResidual( A, x, b, A % ZMumpsID % Comm, r, Activity )
     IF ( MumpsRowScale( Activity, GBlock, Scale ) ) THEN
-      omega = MumpsBackwardError( ABS(r), Scale )
+      rfirst = ABS(r)
+      omega = MumpsBackwardError( rfirst, Scale )
       omega0 = omega
+      omega1 = omega
       it = 0
       Reason = 'iteration limit'
       DO WHILE( it < maxit )
@@ -4933,7 +4985,12 @@ CONTAINS
         END DO
         omegaprev = omega
         CALL ZMumpsResidual( A, x, b, A % ZMumpsID % Comm, r, Activity )
+        IF ( it == 0 ) THEN
+          CALL MumpsGrowRowScale( Activity, GBlock, Scale )
+          omegaprev = MumpsBackwardError( rfirst, Scale )
+        END IF
         omega = MumpsBackwardError( ABS(r), Scale )
+        IF ( it == 0 ) omega1 = omega
         IF ( MumpsRefinementStop( it, omega, omegaprev, tol, Reason, Revert ) ) THEN
           IF ( Revert ) THEN
             x(1:nrows) = xsave
@@ -4942,7 +4999,7 @@ CONTAINS
           EXIT
         END IF
       END DO
-      CALL MumpsRefinementReport( 'ZMumpsRefineSolution', it, omega0, omega, tol, Reason )
+      CALL MumpsRefinementReport( 'ZMumpsRefineSolution', it, omega0, omega1, omega, tol, Reason )
     ELSE
       CALL Warn( 'ZMumpsRefineSolution', 'MUMPS solution not finite: no iterative refinement' )
     END IF
